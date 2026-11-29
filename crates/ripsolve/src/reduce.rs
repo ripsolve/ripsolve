@@ -216,6 +216,7 @@ pub struct Stats {
     pub switched: usize,
     pub substituted: usize,
     pub parallel_rows: usize,
+    pub tightened: usize,
     pub linked: usize,
     pub removed_rows: usize,
 }
@@ -232,6 +233,7 @@ impl Stats {
         self.switched += other.switched;
         self.substituted += other.substituted;
         self.parallel_rows += other.parallel_rows;
+        self.tightened += other.tightened;
         self.linked += other.linked;
         self.removed_rows += other.removed_rows;
     }
@@ -770,65 +772,148 @@ impl<'a> Work<'a> {
                 continue;
             }
             let t = 0.5 * (lo + hi);
-            let largest = self.rows[r].iter().fold(0.0f64, |m, &(_, v)| m.max(v.abs()));
-            let mut order: Vec<(usize, f64)> = self.rows[r].clone();
-            order.sort_by_key(|&(j, _)| (self.integer(j), self.cols[j].len(), j));
-            let pick = order.into_iter().find(|&(j, a)| {
-                let len_j = self.cols[j].len();
-                if len_j > SUBSTITUTE_LENGTH {
-                    return false;
-                }
-                let added = (len_r - 1) * (len_j - 1);
-                if added > len_r + len_j - 1 + SUBSTITUTE_FILL {
-                    return false;
-                }
-                // Integer multiples of the pivot divide exactly, so a small pivot
-                // loses nothing; otherwise it has to be large enough.
-                let whole = self.integral(t / a)
-                    && self.rows[r]
-                        .iter()
-                        .all(|&(k, ak)| k == j || (self.integer(k) && self.integral(ak / a)));
-                if self.integer(j) && !whole {
-                    return false;
-                }
-                if !whole && a.abs() * SUBSTITUTE_PIVOT < largest {
-                    return false;
-                }
-                self.implied_free(j) == (true, true)
-            });
-            let Some((j, a)) = pick else {
+            let Some((j, a)) = self.substitution_pick(r, t, |_, _| true) else {
                 continue;
             };
-            let terms: Vec<(usize, f64)> = self.rows[r].iter().copied().filter(|&(k, _)| k != j).collect();
-            self.records.push(Record::Row {
-                column: j,
-                coefficient: a,
-                terms: terms.clone(),
-                lb: t,
-                ub: t,
-                col_lb: self.col_lb[j],
-                col_ub: self.col_ub[j],
-                integer: self.integer(j),
-            });
-            self.kill_row(r);
-            // x_j = t / a - sum (a_k / a) x_k.
-            let entries = self.cols[j].clone();
-            for (s, aj) in entries {
-                self.shift(s, aj * t / a);
-                for &(k, ak) in &terms {
-                    self.add(s, k, -aj * ak / a);
-                }
-            }
-            let c = self.obj[j];
-            if c != 0.0 {
-                self.offset += c * t / a;
-                for &(k, ak) in &terms {
-                    self.obj[k] -= c * ak / a;
-                }
-            }
-            self.kill_col(j);
-            self.stats.substituted += 1;
+            self.substitute(r, j, a, t);
             changed = true;
+        }
+        Ok(changed)
+    }
+
+    /// The column [`Work::sweep_substitute`] would take out of equation `r`, whose
+    /// right-hand side is `t`, and its coefficient there, among those `also` allows.
+    fn substitution_pick(&self, r: usize, t: f64, also: impl Fn(usize, f64) -> bool) -> Option<(usize, f64)> {
+        let len_r = self.rows[r].len();
+        let largest = self.rows[r].iter().fold(0.0f64, |m, &(_, v)| m.max(v.abs()));
+        let mut order: Vec<(usize, f64)> = self.rows[r].clone();
+        order.sort_by_key(|&(j, _)| (self.integer(j), self.cols[j].len(), j));
+        order.into_iter().find(|&(j, a)| {
+            let len_j = self.cols[j].len();
+            if len_j > SUBSTITUTE_LENGTH {
+                return false;
+            }
+            let added = (len_r - 1) * (len_j - 1);
+            if added > len_r + len_j - 1 + SUBSTITUTE_FILL {
+                return false;
+            }
+            // Integer multiples of the pivot divide exactly, so a small pivot
+            // loses nothing; otherwise it has to be large enough.
+            let whole = self.integral(t / a)
+                && self.rows[r]
+                    .iter()
+                    .all(|&(k, ak)| k == j || (self.integer(k) && self.integral(ak / a)));
+            if self.integer(j) && !whole {
+                return false;
+            }
+            if !whole && a.abs() * SUBSTITUTE_PIVOT < largest {
+                return false;
+            }
+            also(j, a) && self.implied_free(j) == (true, true)
+        })
+    }
+
+    /// Whether `x_j`'s zero reduced cost, `c_j = sum_k a_kj y_k`, forces the dual of
+    /// row `r`, where `x_j` has coefficient `a`, to the sign its sense gives it: at
+    /// least zero for a row bounded below (`at_least`), at most zero for one bounded
+    /// above. Only the signs of `x_j`'s other rows are used.
+    fn dual_sign_implied(&self, r: usize, j: usize, a: f64, at_least: bool) -> bool {
+        // sum over the other rows of a_kj y_k, as [least, most].
+        let (mut least, mut most) = (0.0f64, 0.0f64);
+        for &(k, ak) in &self.cols[j] {
+            if k == r {
+                continue;
+            }
+            let (y_lo, y_hi) = match (self.row_lb[k].is_finite(), self.row_ub[k].is_finite()) {
+                (true, false) => (0.0, f64::INFINITY),
+                (false, true) => (f64::NEG_INFINITY, 0.0),
+                _ => (f64::NEG_INFINITY, f64::INFINITY),
+            };
+            let (l, u) = if ak > 0.0 { (ak * y_lo, ak * y_hi) } else { (ak * y_hi, ak * y_lo) };
+            least += l;
+            most += u;
+        }
+        // y_r = (c - sum) / a.
+        let c = self.obj[j];
+        let (y_least, y_most) = if a > 0.0 { ((c - most) / a, (c - least) / a) } else { ((c - least) / a, (c - most) / a) };
+        if at_least { y_least >= -DUAL_TOLERANCE } else { y_most <= DUAL_TOLERANCE }
+    }
+
+    /// Take column `j`, coefficient `a`, out of equation `r` with right-hand side `t`.
+    fn substitute(&mut self, r: usize, j: usize, a: f64, t: f64) {
+        let terms: Vec<(usize, f64)> = self.rows[r].iter().copied().filter(|&(k, _)| k != j).collect();
+        self.records.push(Record::Row {
+            column: j,
+            coefficient: a,
+            terms: terms.clone(),
+            lb: t,
+            ub: t,
+            col_lb: self.col_lb[j],
+            col_ub: self.col_ub[j],
+            integer: self.integer(j),
+        });
+        self.kill_row(r);
+        // x_j = t / a - sum (a_k / a) x_k.
+        let entries = self.cols[j].clone();
+        for (s, aj) in entries {
+            self.shift(s, aj * t / a);
+            for &(k, ak) in &terms {
+                self.add(s, k, -aj * ak / a);
+            }
+        }
+        let c = self.obj[j];
+        if c != 0.0 {
+            self.offset += c * t / a;
+            for &(k, ak) in &terms {
+                self.obj[k] -= c * ak / a;
+            }
+        }
+        self.kill_col(j);
+        self.stats.substituted += 1;
+    }
+
+    /// Inequalities that hold with equality at some optimum, as equations to take a
+    /// column out of.
+    ///
+    /// HiGHS's aggregator takes a column out of an inequality whose dual is "implied
+    /// free". `a x >= b` has a dual `y_r >= 0`. A continuous column `x_j` whose bounds
+    /// its rows imply can lose them without changing the model, and then its reduced
+    /// cost is zero at every dual solution: `c_j = sum_k a_kj y_k`. If that, with the
+    /// signs of `x_j`'s other rows, forces `y_r >= 0` anyway, making the row `a x = b`
+    /// leaves the dual solutions, so the optimum, of the LP with the integers fixed as
+    /// they were, whatever they are; and then `x_j` comes out of it as out of any
+    /// equation. On `CMS750_4` a time column at no cost with `+1` in one row and `-1`
+    /// in its others says `y_r = sum y_k >= 0`.
+    ///
+    /// One row at a time, each on the model the last left, so each step is checked
+    /// on what it changes. A row is made an equation only for a column to come out,
+    /// since an equation is harder than the inequality for the search to satisfy.
+    fn sweep_tight(&mut self) -> Result<bool, Infeasible> {
+        let mut changed = false;
+        for r in 0..self.rows.len() {
+            let len_r = self.rows[r].len();
+            if !self.row_alive[r] || !(2..=SUBSTITUTE_LENGTH).contains(&len_r) {
+                continue;
+            }
+            let (lo, hi) = (self.row_lb[r], self.row_ub[r]);
+            let (t, at_least) = match (lo.is_finite(), hi.is_finite()) {
+                (true, false) => (lo, true),
+                (false, true) => (hi, false),
+                _ => continue,
+            };
+            // The column, continuous, has to have its bounds implied with the row as
+            // it is, which is how the pick reads them, and the row's dual sign has to
+            // follow. Cheapest first: the bounds read every row of the column.
+            let pick = self.substitution_pick(r, t, |j, a| {
+                !self.integer(j) && self.dual_sign_implied(r, j, a, at_least)
+            });
+            if let Some((j, a)) = pick {
+                self.row_lb[r] = t;
+                self.row_ub[r] = t;
+                self.substitute(r, j, a, t);
+                self.stats.tightened += 1;
+                changed = true;
+            }
         }
         Ok(changed)
     }
@@ -1449,6 +1534,9 @@ pub fn reduce_linked(
             changed |= work.sweep_substitute()?;
         }
         if !changed {
+            changed |= work.sweep_tight()?;
+        }
+        if !changed {
             // The most expensive, and only once the cheap rules have run dry.
             changed |= work.sweep_dominated()?;
             changed |= work.sweep_dominance();
@@ -1630,6 +1718,29 @@ mod tests {
                 b.row(&terms, RowSense::Eq, least);
             }
         }
+        if next() % 2 == 0 {
+            // A time column: wide bounds, little or no cost, one sign in one row and
+            // the other in the rest, or one sign everywhere. The rows it is in may hold
+            // with equality at an optimum, and it may come out of one of them.
+            let t = b.continuous("time", -50.0, 50.0);
+            objective.push((t, [0.0, 0.0, 1.0, -1.0][(next() % 4) as usize]));
+            let finite: Vec<usize> =
+                columns.iter().zip(&bounds).filter(|(_, (_, hi))| hi.is_finite()).map(|(&j, _)| j).collect();
+            let rows = 1 + (next() % 3) as usize;
+            let flip = next() % 2 == 0;
+            for k in 0..rows {
+                let sign = if k == 0 || !flip { 1.0 } else { -1.0 };
+                let mut terms = vec![(t, sign)];
+                for &j in &finite {
+                    if next() % 3 == 0 {
+                        terms.push((j, (next() % 5) as f64 - 2.0));
+                    }
+                }
+                terms.retain(|&(_, a)| a != 0.0);
+                let s = if next() % 3 == 0 { RowSense::Le } else { RowSense::Ge };
+                b.row(&terms, s, (next() % 7) as f64 - 3.0);
+            }
+        }
         b.objective(&objective);
         b.build()
     }
@@ -1673,6 +1784,7 @@ mod tests {
             totals.switched += stats.switched;
             totals.substituted += stats.substituted;
             totals.parallel_rows += stats.parallel_rows;
+            totals.tightened += stats.tightened;
             let small = search::solve(&smaller, plain());
             assert_eq!(small.status, direct.status, "seed {seed} merge {merge}: status, {stats:?}");
             match (small.objective, direct.objective) {
@@ -1720,6 +1832,7 @@ mod tests {
             ("switched", totals.switched),
             ("substituted", totals.substituted),
             ("parallel rows", totals.parallel_rows),
+            ("tightened", totals.tightened),
         ] {
             assert!(count > 20, "{rule} was reached only {count} times");
         }
@@ -1861,5 +1974,28 @@ mod tests {
         assert_eq!(solved.objective, before.objective);
         let expanded = map.expand(&solved.x);
         assert_eq!(expanded, vec![0.0, 1.0, 0.0, 2048.0]);
+    }
+
+    #[test]
+    fn an_inequality_whose_dual_sign_is_implied_gives_up_a_column() {
+        // t at no cost, +1 in r1 and -1 in r2: c_t = y1 - y2 = 0 says y1 = y2 >= 0,
+        // so r1 can hold with equality and t comes out of it. t's bounds are implied
+        // by r1 and r2 from x's and y's.
+        let mut b = Builder::new(Sense::Minimize);
+        let x = b.binary("x");
+        let y = b.binary("y");
+        let z = b.binary("z");
+        let t = b.continuous("t", -100.0, 100.0);
+        b.objective(&[(x, 3.0), (y, 2.0), (z, 2.0)]);
+        b.row(&[(t, 1.0), (x, -4.0), (z, 1.0)], RowSense::Ge, 1.0);
+        b.row(&[(t, -1.0), (y, 5.0), (z, 1.0)], RowSense::Ge, 2.0);
+        let problem = b.build();
+        let (smaller, map, stats) = reduce(&problem, 1e-9).unwrap().unwrap();
+        assert!(stats.tightened >= 1, "{stats:?}");
+        let before = search::solve(&problem, plain());
+        let solved = search::solve(&smaller, plain());
+        assert_eq!(solved.objective, before.objective);
+        let expanded = map.expand(&solved.x);
+        assert!(crate::heuristic::is_feasible(&problem, &expanded, 1e-9), "{expanded:?}");
     }
 }

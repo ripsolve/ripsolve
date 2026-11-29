@@ -78,6 +78,19 @@
 
 ### Performance
 
+- **A column out of an inequality that holds with equality at an optimum.** HiGHS's
+  aggregator, for one-sided rows: a continuous column whose bounds its rows imply
+  has a reduced cost of zero at every dual solution, and when that, with the signs
+  of its other rows, forces the row's dual to the sign the row gives it anyway, the
+  row can be an equation without changing the optimum of the LP left with the
+  integers fixed, whatever they are; the column then comes out of it. One row at a
+  time, on the model the last one left, and only where a column comes out.
+  `CMS750_4` goes from 13384 rows and 10198 columns to 12831 and 9901, against
+  HiGHS's 12825 and 9895; `map10` and `map16715-04` from 29062 columns to 16166.
+  Fourteen of the 240 instances reduce differently. On those, no closure changes;
+  `neos-873061` ends at 128.37 where it ended at 12964 (the optimum is 113.66), and
+  `trento1` at 4.65e7 where it ended at 1.79e7, RENS ending elsewhere. Presolve
+  takes no more than 0.6 s longer on any of the 240.
 - **Facing inequalities made one equation, and integer columns substituted on a
   small pivot when it divides exactly.** Two rows that are multiples of one another
   and pin their sum to one value become that equation, which the doubleton rule can
