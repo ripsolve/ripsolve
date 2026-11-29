@@ -78,6 +78,15 @@
 
 ### Performance
 
+- **Propagated RENS also where the root found a poor point.** HiGHS runs its RENS at
+  the root whatever it holds; here it runs after the root RINS rounds, where the gap
+  is still above 1% and the chain has not run it already. After RINS rather than
+  before, since on `cbs-cta` RINS takes the pump's point to the optimum at once and
+  RENS ahead of it spent 25 seconds on a worse one. Over 50 instances at 80 seconds on
+  twelve threads (the 31 closed and 19 HiGHS closes that this does not), run
+  alternately with the build before: 34 closed against 31, none wrong.
+  `neos-1171448` closes in 37 seconds, `swath1` in 19, and `air05` in 72;
+  `neos-960392` ends at -232 where it ended at -181, against -238.
 - **RENS as HiGHS runs it, where the relaxation's box holds no point.** When fixing
   every integer the root relaxation leaves integral gives a sub-model with no point,
   the integers are instead fixed one at a time at the relaxation's values, the most

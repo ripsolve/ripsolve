@@ -3503,6 +3503,9 @@ fn solve_once(
     // chain's own jump and corners, which start from the bounds as it does, have nothing
     // to add once it has run.
     let jumped = mailbox.is_some_and(Mailbox::jump_done);
+    // Whether propagated RENS has had its turn in the chain, so the run below does not
+    // repeat it.
+    let rens_ran = std::cell::Cell::new(false);
     if options.heuristic_frequency > 0 && root.status == LpStatus::Optimal {
         // Rounding costs no LP at all, diving a short chain of them, the pump the
         // most. Fixing with propagation costs no LP either and still comes last: it is
@@ -3650,6 +3653,7 @@ fn solve_once(
                         &options,
                         remaining_until(options.deadline),
                         separation,
+                        &rens_ran,
                     )
                     .map(|(objective, x)| heuristic::Incumbent { objective, x });
                     timed("rens", found)
@@ -3834,6 +3838,35 @@ fn solve_once(
         .filter(|(_, x)| admitted(separation, x)) else {
             break;
         };
+        incumbent = objective;
+        incumbent_x = Some(x);
+        heuristic_solutions += 1;
+    }
+
+    // Propagated RENS where the chain found a point but a poor one, as HiGHS runs its
+    // RENS at the root whatever it holds. On `neos-960392` the dive finds -171 and the
+    // bound is already the optimum, -238. After RINS rather than before: on `cbs-cta`
+    // RINS takes the pump's point to the optimum at once, and RENS ahead of it spent
+    // 25 seconds on a worse one.
+    if options.improvement_frequency > 0
+        && options.heuristic_frequency > 0
+        && !rens_ran.get()
+        && RENS_DEPTH.with(|d| d.get()) == 0
+        && incumbent.is_finite()
+        && incumbent - root_bound > RENS_AGAIN_GAP * (incumbent + problem.obj_offset).abs().max(1.0)
+        && let Some((objective, x)) = rens_propagated(
+            problem,
+            &root.x,
+            &options,
+            remaining_until(options.deadline),
+            separation,
+        )
+        && objective < incumbent
+        && admitted(separation, &x)
+    {
+        if tracing {
+            eprintln!("  rens again: found {objective} at {:.1}s", started.elapsed().as_secs_f64());
+        }
         incumbent = objective;
         incumbent_x = Some(x);
         heuristic_solutions += 1;
@@ -5053,9 +5086,11 @@ fn rens(
     options: &Options,
     remaining: Option<Duration>,
     separation: Option<&Separation>,
+    propagated: &std::cell::Cell<bool>,
 ) -> Option<(f64, Vec<f64>)> {
     let deadline = remaining.map(|left| Instant::now() + left);
     rens_boxed(problem, relaxation, options, remaining, separation).or_else(|| {
+        propagated.set(true);
         rens_propagated(problem, relaxation, options, remaining_until(deadline), separation)
     })
 }
@@ -5206,6 +5241,10 @@ const RENS_NESTING: usize = 2;
 /// The share of the integer columns propagated RENS decides before searching the rest.
 /// HiGHS draws its rate from around 0.6 and learns from it; this is the start of that.
 const RENS_TARGET_FIXED: f64 = 0.6;
+
+/// The relative gap above which propagated RENS runs at the root though the chain
+/// found a point.
+const RENS_AGAIN_GAP: f64 = 0.01;
 
 /// Sub-models propagated RENS tries, halving its rate after each proved empty.
 const RENS_RETRIES: usize = 3;
