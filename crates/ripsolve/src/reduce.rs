@@ -53,6 +53,13 @@ const DUAL_PASSES: usize = 10;
 /// The longest equation, and the longest column, [`Work::sweep_substitute`] tries.
 const SUBSTITUTE_LENGTH: usize = 20;
 
+/// [`Work::sweep_parallel`] groups rows by their coefficients over the first, on a
+/// grid this fine, and then checks each pair to [`PARALLEL_TOLERANCE`].
+const PARALLEL_GRID: f64 = 1e9;
+
+/// How far apart two scaled coefficients may be for their rows to be parallel.
+const PARALLEL_TOLERANCE: f64 = 1e-9;
+
 /// How many more entries one substitution may leave the model with than it had.
 const SUBSTITUTE_FILL: usize = 10;
 
@@ -208,6 +215,7 @@ pub struct Stats {
     pub dominated_pairs: usize,
     pub switched: usize,
     pub substituted: usize,
+    pub parallel_rows: usize,
     pub linked: usize,
     pub removed_rows: usize,
 }
@@ -223,6 +231,7 @@ impl Stats {
         self.dominated_pairs += other.dominated_pairs;
         self.switched += other.switched;
         self.substituted += other.substituted;
+        self.parallel_rows += other.parallel_rows;
         self.linked += other.linked;
         self.removed_rows += other.removed_rows;
     }
@@ -439,6 +448,86 @@ impl<'a> Work<'a> {
                     changed = true;
                 }
                 _ => {}
+            }
+        }
+        Ok(changed)
+    }
+
+    /// Rows that are multiples of one another and together make an equation, which
+    /// becomes one row.
+    ///
+    /// Two inequalities facing each other can make an equation: on `CMS750_4` some 1500
+    /// pairs `t_a - t_b >= d` and `t_b - t_a >= -d` say `t_a - t_b = d`, which the
+    /// doubleton rule then takes a column out with. HiGHS finds these by the same
+    /// hashing.
+    ///
+    /// Only that case is taken: rows that do not meet in an equation stay as they
+    /// are. Two facing rows with room between, made one range, share a weight in the
+    /// feasibility jump, and on the big-M pairs of `neos-5107597-kakapo` it then found
+    /// nothing where it had found a point. Dropping exact duplicates left the root of
+    /// `dano3_3` unfinished at 80 seconds, where it had closed in 61, and gains
+    /// nothing the doubleton rule can use.
+    fn sweep_parallel(&mut self) -> Result<bool, Infeasible> {
+        let mut groups: std::collections::HashMap<Vec<(usize, i64)>, Vec<usize>> =
+            std::collections::HashMap::new();
+        let mut scale = vec![0.0; self.rows.len()];
+        for (i, scaled) in scale.iter_mut().enumerate() {
+            if !self.row_alive[i] || self.rows[i].len() < 2 {
+                continue;
+            }
+            let mut entries = self.rows[i].clone();
+            entries.sort_unstable_by_key(|&(j, _)| j);
+            let s = entries[0].1;
+            *scaled = s;
+            let key = entries
+                .iter()
+                .map(|&(j, a)| (j, (a / s * PARALLEL_GRID).round() as i64))
+                .collect();
+            groups.entry(key).or_default().push(i);
+        }
+        let mut changed = false;
+        for group in groups.into_values().filter(|g| g.len() > 1) {
+            let keep = group[0];
+            let s = scale[keep];
+            // The kept row in its own scale: `s * (row / s)`.
+            let mut entries = self.rows[keep].clone();
+            entries.sort_unstable_by_key(|&(j, _)| j);
+            for &other in &group[1..] {
+                let t = scale[other];
+                let mut theirs = self.rows[other].clone();
+                theirs.sort_unstable_by_key(|&(j, _)| j);
+                let same = entries.iter().zip(&theirs).all(|(&(_, a), &(_, b))| {
+                    (a / s - b / t).abs() <= PARALLEL_TOLERANCE * (a / s).abs().max(1.0)
+                });
+                if !same {
+                    continue;
+                }
+                // `row_other / t` in [lb / t, ub / t], swapped for negative `t`; then
+                // times `s` for the kept row, swapped again for negative `s`.
+                let ratio = s / t;
+                let (mut lo, mut hi) = (self.row_lb[other] * ratio, self.row_ub[other] * ratio);
+                if ratio < 0.0 {
+                    std::mem::swap(&mut lo, &mut hi);
+                }
+                let lb = self.row_lb[keep].max(lo);
+                let ub = self.row_ub[keep].min(hi);
+                let width = self.tolerance * lb.abs().max(ub.abs()).max(1.0);
+                if lb > ub + width {
+                    return Err(Infeasible);
+                }
+                let already = self.row_ub[keep] - self.row_lb[keep] <= width;
+                if already || lb <= ub - width {
+                    // Not a new equation: a duplicate, a range, or the kept row was one
+                    // already. Merging those measured worse; see above.
+                    continue;
+                }
+                // Met within the tolerance (both finite, then): one point.
+                let point = 0.5 * (lb + ub);
+                self.row_lb[keep] = point;
+                self.row_ub[keep] = point;
+                self.kill_row(other);
+                self.stats.parallel_rows += 1;
+                changed = true;
             }
         }
         Ok(changed)
@@ -666,7 +755,9 @@ impl<'a> Work<'a> {
     ///
     /// An integer column goes only when the rest of the equation makes it integral:
     /// integer columns with coefficients and a right-hand side that are integral
-    /// multiples of its own.
+    /// multiples of its own. Such a pivot divides exactly, so it need not be large:
+    /// on `rococoC10-001000` each general integer is the sum of a few binaries with
+    /// coefficients in the tens of thousands and a pivot of one.
     fn sweep_substitute(&mut self) -> Result<bool, Infeasible> {
         let mut changed = false;
         for r in 0..self.rows.len() {
@@ -684,21 +775,24 @@ impl<'a> Work<'a> {
             order.sort_by_key(|&(j, _)| (self.integer(j), self.cols[j].len(), j));
             let pick = order.into_iter().find(|&(j, a)| {
                 let len_j = self.cols[j].len();
-                if len_j > SUBSTITUTE_LENGTH || a.abs() * SUBSTITUTE_PIVOT < largest {
+                if len_j > SUBSTITUTE_LENGTH {
                     return false;
                 }
                 let added = (len_r - 1) * (len_j - 1);
                 if added > len_r + len_j - 1 + SUBSTITUTE_FILL {
                     return false;
                 }
-                if self.integer(j) {
-                    let whole = self.integral(t / a)
-                        && self.rows[r]
-                            .iter()
-                            .all(|&(k, ak)| k == j || (self.integer(k) && self.integral(ak / a)));
-                    if !whole {
-                        return false;
-                    }
+                // Integer multiples of the pivot divide exactly, so a small pivot
+                // loses nothing; otherwise it has to be large enough.
+                let whole = self.integral(t / a)
+                    && self.rows[r]
+                        .iter()
+                        .all(|&(k, ak)| k == j || (self.integer(k) && self.integral(ak / a)));
+                if self.integer(j) && !whole {
+                    return false;
+                }
+                if !whole && a.abs() * SUBSTITUTE_PIVOT < largest {
+                    return false;
                 }
                 self.implied_free(j) == (true, true)
             });
@@ -1320,6 +1414,20 @@ pub fn reduce(
     reduce_linked(problem, tolerance, &[])
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Tests turn [`Work::sweep_parallel`] off to reach the rules it would preempt.
+    static NO_PARALLEL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+fn merges_parallel_rows() -> bool {
+    #[cfg(test)]
+    if NO_PARALLEL.with(|c| c.get()) {
+        return false;
+    }
+    true
+}
+
 /// [`reduce`], first substituting out the columns `links` says follow a binary.
 pub fn reduce_linked(
     problem: &Problem,
@@ -1334,6 +1442,9 @@ pub fn reduce_linked(
         changed |= work.sweep_singletons();
         changed |= work.sweep_doubletons()?;
         changed |= work.sweep_switched()?;
+        if !changed && merges_parallel_rows() {
+            changed |= work.sweep_parallel()?;
+        }
         if !changed {
             changed |= work.sweep_substitute()?;
         }
@@ -1531,7 +1642,10 @@ mod tests {
     fn a_reduced_model_has_the_same_optimum_and_the_map_recovers_it() {
         let mut reduced_any = 0;
         let mut totals = Stats::default();
-        for seed in 0..600u64 {
+        // Each model with and without merging parallel rows: the merge takes over
+        // structure other rules would reach, and both ways have to be sound.
+        for (seed, merge) in (0..600u64).flat_map(|s| [(s, true), (s, false)]) {
+            NO_PARALLEL.with(|c| c.set(!merge));
             let problem = model(seed);
             // A column with no upper bound can make the model unbounded, which neither
             // search reports as such and which leaves nothing to compare.
@@ -1544,7 +1658,7 @@ mod tests {
                 Ok(Some(r)) => r,
                 Ok(None) => continue,
                 Err(Infeasible) => {
-                    assert_eq!(direct.status, Status::Infeasible, "seed {seed}: reduce said infeasible");
+                    assert_eq!(direct.status, Status::Infeasible, "seed {seed} merge {merge}: reduce said infeasible");
                     continue;
                 }
             };
@@ -1558,41 +1672,42 @@ mod tests {
             totals.dominated_pairs += stats.dominated_pairs;
             totals.switched += stats.switched;
             totals.substituted += stats.substituted;
+            totals.parallel_rows += stats.parallel_rows;
             let small = search::solve(&smaller, plain());
-            assert_eq!(small.status, direct.status, "seed {seed}: status, {stats:?}");
+            assert_eq!(small.status, direct.status, "seed {seed} merge {merge}: status, {stats:?}");
             match (small.objective, direct.objective) {
                 (Some(a), Some(b)) => {
                     assert!(
                         (a - b).abs() <= 1e-6 * b.abs().max(1.0),
-                        "seed {seed}: reduced {a}, original {b}, {stats:?}"
+                        "seed {seed} merge {merge}: reduced {a}, original {b}, {stats:?}"
                     );
                     let expanded = map.expand(&small.x);
-                    assert_eq!(expanded.len(), problem.n_cols(), "seed {seed}: width");
+                    assert_eq!(expanded.len(), problem.n_cols(), "seed {seed} merge {merge}: width");
                     let scored: f64 = problem.obj.iter().zip(&expanded).map(|(c, v)| c * v).sum();
                     let scored = problem.objective_value(scored + problem.obj_offset);
                     assert!(
                         (scored - a).abs() <= 1e-6 * a.abs().max(1.0),
-                        "seed {seed}: the expanded point scores {scored} where the reduced \
+                        "seed {seed} merge {merge}: the expanded point scores {scored} where the reduced \
                          search claimed {a}, {stats:?}"
                     );
                     assert!(
                         crate::heuristic::is_feasible(&problem, &expanded, 1e-6),
-                        "seed {seed}: the expanded point is not feasible for the original, \
+                        "seed {seed} merge {merge}: the expanded point is not feasible for the original, \
                          {stats:?}: {expanded:?}"
                     );
                     for j in problem.integer_columns() {
                         assert!(
                             (expanded[j] - expanded[j].round()).abs() <= 1e-6,
-                            "seed {seed}: column {j} came back fractional at {}",
+                            "seed {seed} merge {merge}: column {j} came back fractional at {}",
                             expanded[j]
                         );
                     }
                 }
                 (None, None) => {}
-                (a, b) => panic!("seed {seed}: reduced {a:?}, original {b:?}, {stats:?}"),
+                (a, b) => panic!("seed {seed} merge {merge}: reduced {a:?}, original {b:?}, {stats:?}"),
             }
         }
-        assert!(reduced_any > 300, "only {reduced_any} models reduced");
+        assert!(reduced_any > 600, "only {reduced_any} models reduced");
         // Every rule has to have been reached, or this checked less than it says.
         for (rule, count) in [
             ("fixed", totals.fixed_columns),
@@ -1604,6 +1719,7 @@ mod tests {
             ("dominated pair", totals.dominated_pairs),
             ("switched", totals.switched),
             ("substituted", totals.substituted),
+            ("parallel rows", totals.parallel_rows),
         ] {
             assert!(count > 20, "{rule} was reached only {count} times");
         }
@@ -1614,7 +1730,10 @@ mod tests {
     #[test]
     fn the_full_pass_has_the_same_optimum_and_the_map_recovers_it() {
         let mut totals = Stats::default();
-        for seed in 0..600u64 {
+        // Each model with and without merging parallel rows: the merge takes over
+        // structure other rules would reach, and both ways have to be sound.
+        for (seed, merge) in (0..600u64).flat_map(|s| [(s, true), (s, false)]) {
+            NO_PARALLEL.with(|c| c.set(!merge));
             let problem = model(seed);
             if crate::lp::Lp::relaxation(&problem).solve().status == crate::lp::LpStatus::Unbounded {
                 continue;
@@ -1624,25 +1743,25 @@ mod tests {
                 Ok(Some(r)) => r,
                 Ok(None) => continue,
                 Err(Infeasible) => {
-                    assert_eq!(direct.status, Status::Infeasible, "seed {seed}: said infeasible");
+                    assert_eq!(direct.status, Status::Infeasible, "seed {seed} merge {merge}: said infeasible");
                     continue;
                 }
             };
             totals.absorb(&stats);
             let small = search::solve(&smaller, plain());
-            assert_eq!(small.status, direct.status, "seed {seed}: status, {stats:?}");
+            assert_eq!(small.status, direct.status, "seed {seed} merge {merge}: status, {stats:?}");
             if let (Some(a), Some(b)) = (small.objective, direct.objective) {
-                assert!((a - b).abs() <= 1e-6 * b.abs().max(1.0), "seed {seed}: {a} against {b}, {stats:?}");
+                assert!((a - b).abs() <= 1e-6 * b.abs().max(1.0), "seed {seed} merge {merge}: {a} against {b}, {stats:?}");
                 let expanded = map.expand(&small.x);
                 let scored: f64 = problem.obj.iter().zip(&expanded).map(|(c, v)| c * v).sum();
                 let scored = problem.objective_value(scored + problem.obj_offset);
-                assert!((scored - a).abs() <= 1e-6 * a.abs().max(1.0), "seed {seed}: scores {scored}, {stats:?}");
+                assert!((scored - a).abs() <= 1e-6 * a.abs().max(1.0), "seed {seed} merge {merge}: scores {scored}, {stats:?}");
                 assert!(
                     crate::heuristic::is_feasible(&problem, &expanded, 1e-6),
-                    "seed {seed}: infeasible for the original, {stats:?}: {expanded:?}"
+                    "seed {seed} merge {merge}: infeasible for the original, {stats:?}: {expanded:?}"
                 );
                 for j in problem.integer_columns() {
-                    assert!((expanded[j] - expanded[j].round()).abs() <= 1e-6, "seed {seed}: column {j} fractional");
+                    assert!((expanded[j] - expanded[j].round()).abs() <= 1e-6, "seed {seed} merge {merge}: column {j} fractional");
                 }
             }
         }
@@ -1687,5 +1806,60 @@ mod tests {
         // s = 3 - x - y, cost 3 - 0.5x - 0.75y: both binaries at one.
         assert_eq!(expanded, vec![1.0, 1.0, 1.0]);
         assert_eq!(solved.objective, Some(1.75));
+    }
+
+    #[test]
+    fn parallel_inequalities_facing_each_other_make_an_equation() {
+        // 2t - 2u >= 6 and u - t >= -3 say t - u = 3, and the doubleton rule then
+        // takes a column out; a third row, a multiple of neither, stays.
+        let mut b = Builder::new(Sense::Minimize);
+        let t = b.continuous("t", 0.0, 100.0);
+        let u = b.continuous("u", 0.0, 100.0);
+        let x = b.binary("x");
+        b.objective(&[(t, 1.0), (x, 5.0)]);
+        b.row(&[(t, 2.0), (u, -2.0)], RowSense::Ge, 6.0);
+        b.row(&[(u, 1.0), (t, -1.0)], RowSense::Ge, -3.0);
+        b.row(&[(u, 1.0), (x, 4.0)], RowSense::Ge, 4.0);
+        let problem = b.build();
+        let (smaller, map, stats) = reduce(&problem, 1e-9).unwrap().unwrap();
+        assert_eq!(stats.parallel_rows, 1, "{stats:?}");
+        let before = search::solve(&problem, plain());
+        let solved = search::solve(&smaller, plain());
+        assert_eq!(solved.objective, before.objective);
+        let expanded = map.expand(&solved.x);
+        assert!((expanded[t] - expanded[u] - 3.0).abs() < 1e-9, "{expanded:?}");
+    }
+
+    #[test]
+    fn parallel_rows_that_cannot_both_hold_are_infeasible() {
+        let mut b = Builder::new(Sense::Minimize);
+        let t = b.continuous("t", 0.0, 100.0);
+        let u = b.continuous("u", 0.0, 100.0);
+        b.objective(&[(t, 1.0)]);
+        b.row(&[(t, 1.0), (u, -1.0)], RowSense::Ge, 5.0);
+        b.row(&[(t, -3.0), (u, 3.0)], RowSense::Ge, -6.0);
+        assert!(reduce(&b.build(), 1e-9).is_err());
+    }
+
+    #[test]
+    fn an_integer_column_goes_on_a_small_pivot_when_it_divides_exactly() {
+        // y = 34000 a + 2048 b + 2048 c: the pivot of one is far below the largest
+        // entry, but every multiple is whole, so y goes into its other row exactly.
+        let mut b = Builder::new(Sense::Minimize);
+        let a = b.binary("a");
+        let bb = b.binary("b");
+        let c = b.binary("c");
+        let y = b.column("y", 0.0, 40000.0, VarType::Integer);
+        b.objective(&[(a, 3.0), (bb, 1.0), (c, 1.0)]);
+        b.row(&[(y, 1.0), (a, -34000.0), (bb, -2048.0), (c, -2048.0)], RowSense::Eq, 0.0);
+        b.row(&[(y, 1.0), (bb, 1.0)], RowSense::Ge, 2049.0);
+        let problem = b.build();
+        let (smaller, map, stats) = reduce(&problem, 1e-9).unwrap().unwrap();
+        assert_eq!(stats.substituted, 1);
+        let before = search::solve(&problem, plain());
+        let solved = search::solve(&smaller, plain());
+        assert_eq!(solved.objective, before.objective);
+        let expanded = map.expand(&solved.x);
+        assert_eq!(expanded, vec![0.0, 1.0, 0.0, 2048.0]);
     }
 }

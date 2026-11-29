@@ -78,6 +78,26 @@
 
 ### Performance
 
+- **Facing inequalities made one equation, and integer columns substituted on a
+  small pivot when it divides exactly.** Two rows that are multiples of one another
+  and pin their sum to one value become that equation, which the doubleton rule can
+  then take a column out with. On `CMS750_4` some 1500 pairs `t_a - t_b >= d`,
+  `t_b - t_a >= -d` become equations and as many time columns go, leaving 13384
+  rows and 10198 columns, where HiGHS's first pass reaches the same 13384 and
+  10198. Parallel rows that make no equation are left alone: merged, a facing pair
+  with room between cost `neos-5107597-kakapo` its point, and dropping exact
+  duplicates left `dano3_3`'s root unfinished at 80 seconds, where it had closed in
+  61. Separately, an integer column defined by an
+  equation whose other entries are integer multiples of its own was refused
+  substitution when its coefficient was under a hundredth of the row's largest; the
+  division is exact, so that rule no longer applies to it. On `rococoC10-001000`,
+  123 general integers, each a sum of binaries with coefficients in the tens of
+  thousands, go, leaving 618 rows and 2443 columns against HiGHS's 576 and 2442.
+  The feasibility jump finds a point on `CMS750_4` in 0.8 s and on
+  `rococoC10-001000` in 0.1 s; neither had one before. On the 62 instances whose
+  root solves but which ended with no point, 26 now have one, against 24. The
+  instances that close still close, `neos-860300` aside, whose reduced model is
+  unchanged and which takes from 39 to 83 seconds from one run to the next.
 - **A second feasibility jump, HiGHS's, taking turns with the first.** The search
   Luteberget and Sartor describe, as HiGHS runs it: each column keeps one candidate
   move whose score is updated for a constant cost per entry as other columns move;
