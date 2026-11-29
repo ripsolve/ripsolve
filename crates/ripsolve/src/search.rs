@@ -3517,8 +3517,15 @@ fn solve_once(
             }
             found
         };
+        // Inside propagated RENS, the next level of it is what the share is for. The
+        // dive and the pump spent all of it on `nursesched-sprint02`'s first sub-model
+        // and found nothing, leaving the nested search no time at all.
+        let in_rens = RENS_DEPTH.with(|d| d.get()) > 0;
         let found = timed("round", heuristic::round(problem, &root.x, &options.heuristic_limits))
             .or_else(|| {
+                if in_rens {
+                    return None;
+                }
                 let found = heuristic::dive(
                     problem,
                     &mut lp,
@@ -3531,6 +3538,9 @@ fn solve_once(
                 timed("dive", found)
             })
             .or_else(|| {
+                if in_rens {
+                    return None;
+                }
                 let found = heuristic::feasibility_pump(
                     problem,
                     &mut lp,
@@ -3589,6 +3599,21 @@ fn solve_once(
                 if jumped {
                     return None;
                 }
+                // Inside propagated RENS, the next level first: jump's point there is
+                // a poor one, and once held, the chain stops before RENS is reached.
+                if in_rens && RENS_DEPTH.with(|d| d.get()) <= RENS_NESTING {
+                    let found = rens_propagated(
+                        problem,
+                        &root.x,
+                        &options,
+                        remaining_until(options.deadline),
+                        separation,
+                    )
+                    .map(|(objective, x)| heuristic::Incumbent { objective, x });
+                    if let Some(found) = timed("nested rens", found) {
+                        return Some(found);
+                    }
+                }
                 timed("jump", jump(None, JUMP_BUDGET))
             })
             // Last of all, and cheapest of all. A corner of the box is usually a poor
@@ -3616,7 +3641,8 @@ fn solve_once(
         let found = found.or_else(|| {
             // Where the chain found nothing, the neighbourhood of the relaxation too,
             // and the better of its point and jump's; see `rens`.
-            let searched = (options.improvement_frequency > 0)
+            // Inside propagated RENS it has already had its turn, ahead of jump.
+            let searched = (options.improvement_frequency > 0 && RENS_DEPTH.with(|d| d.get()) == 0)
                 .then(|| {
                     let found = rens(
                         problem,
@@ -5022,6 +5048,176 @@ fn improve(
 /// on. Its sub-model is a restriction of the caller's, so whatever comes back is a
 /// point of the original, and it is checked rather than trusted all the same.
 fn rens(
+    problem: &Problem,
+    relaxation: &[f64],
+    options: &Options,
+    remaining: Option<Duration>,
+    separation: Option<&Separation>,
+) -> Option<(f64, Vec<f64>)> {
+    let deadline = remaining.map(|left| Instant::now() + left);
+    rens_boxed(problem, relaxation, options, remaining, separation).or_else(|| {
+        rens_propagated(problem, relaxation, options, remaining_until(deadline), separation)
+    })
+}
+
+/// RENS as HiGHS runs it, for where fixing everything the relaxation left integral says
+/// too much. Integer columns are fixed at the relaxation's values one at a time, most
+/// locked first, each fixing propagated, until a share of the integers is decided; the
+/// rest keep the whole of their domains. A fixing propagation refutes is undone and
+/// skipped. A sub-model proved to hold no point is tried again deciding half as much.
+///
+/// On `nursesched-sprint02` the relaxation leaves 95% of the integers integral, and
+/// fixing all of them leaves a sub-model with no point in it, however far it is widened;
+/// HiGHS fixes about 60% and finds the optimum in its sub-MIP.
+fn rens_propagated(
+    problem: &Problem,
+    relaxation: &[f64],
+    options: &Options,
+    remaining: Option<Duration>,
+    separation: Option<&Separation>,
+) -> Option<(f64, Vec<f64>)> {
+    if remaining.is_some_and(|left| left.is_zero()) || relaxation.len() != problem.n_cols() {
+        return None;
+    }
+    let integers = problem.integer_columns().count();
+    if integers == 0 {
+        return None;
+    }
+    let deadline = remaining.map(|left| Instant::now() + left);
+    let tolerance = options.integrality_tolerance;
+    let csr = problem.matrix.to_csr();
+    let conflicts = cuts::Conflicts::of(problem);
+
+    // Most locked first, as HiGHS orders its columns: a column every row pulls both
+    // ways is the one whose value the relaxation has most reason for.
+    let mut up = vec![0usize; problem.n_cols()];
+    let mut down = vec![0usize; problem.n_cols()];
+    for j in problem.integer_columns() {
+        let (rows, values) = problem.matrix.column(j);
+        for (&i, &a) in rows.iter().zip(values) {
+            let (lo, hi) = (problem.row_lb[i].is_finite(), problem.row_ub[i].is_finite());
+            if (a > 0.0 && hi) || (a < 0.0 && lo) {
+                up[j] += 1;
+            }
+            if (a > 0.0 && lo) || (a < 0.0 && hi) {
+                down[j] += 1;
+            }
+        }
+    }
+    let score = |j: usize| (up[j] as f64 + 1e-6) * (down[j] as f64 + 1e-6);
+    // What a fractional column is fixed to: towards the worse objective, as HiGHS does
+    // when the column has not moved from the root, or the nearer integer at no cost.
+    let target_of = |j: usize| {
+        let v = relaxation[j];
+        let c = problem.obj[j];
+        if c > 0.0 {
+            v.ceil()
+        } else if c < 0.0 {
+            v.floor()
+        } else {
+            v.round()
+        }
+    };
+    let fractional = |j: usize| (relaxation[j] - relaxation[j].round()).abs() > tolerance;
+    let mut integral: Vec<usize> = problem.integer_columns().filter(|&j| !fractional(j)).collect();
+    integral.sort_by(|&a, &b| score(b).total_cmp(&score(a)).then(a.cmp(&b)));
+    let mut rest: Vec<usize> = problem.integer_columns().filter(|&j| fractional(j)).collect();
+    rest.sort_by(|&a, &b| {
+        let (da, db) = ((target_of(a) - relaxation[a]).abs(), (target_of(b) - relaxation[b]).abs());
+        da.total_cmp(&db).then(a.cmp(&b))
+    });
+    let work_ceiling = problem.matrix.nnz().saturating_mul(RENS_PROPAGATION_WORK).max(10_000_000);
+
+    let mut rate = RENS_TARGET_FIXED;
+    let mut scratch = Vec::new();
+    // Retried only at the top: below it a sub-model proved empty is the sign to hand
+    // back, and on `ns1208400` retrying at every level cost 11 seconds of a 13 second
+    // solve the tree finishes in 2 without it.
+    let retries = if RENS_DEPTH.with(|d| d.get()) == 0 { RENS_RETRIES } else { 1 };
+    for _ in 0..retries {
+        let mut state =
+            heuristic::Propagator::new(problem, &conflicts, &csr, options.heuristic_limits.feasibility_tolerance);
+        state.seed_fixed();
+        if state.propagate(work_ceiling) == heuristic::Sweep::Refuted {
+            if std::env::var_os("RIPSOLVE_TRACE").is_some() {
+                eprintln!("  rens: propagated, model refuted by propagation");
+            }
+            return None;
+        }
+        state.commit();
+        let goal = (rate * integers as f64).ceil() as usize;
+        let mut fixed = problem.integer_columns().filter(|&j| state.fixed(j)).count();
+        let mut refuted = 0usize;
+        for &j in integral.iter().chain(&rest) {
+            if fixed >= goal || state.work() > work_ceiling || refuted > RENS_REFUTATIONS {
+                break;
+            }
+            if state.fixed(j) {
+                continue;
+            }
+            let value = if fractional(j) { target_of(j) } else { relaxation[j].round() };
+            let value = value.max(state.lower(j)).min(state.upper(j));
+            let mark = state.mark();
+            if state.fix(j, value) && state.propagate(work_ceiling) != heuristic::Sweep::Refuted {
+                state.fixed_since(mark, &mut scratch);
+                fixed += scratch.iter().filter(|&&k| problem.is_integer(k)).count();
+                state.commit();
+            } else {
+                state.rewind(mark);
+                refuted += 1;
+            }
+        }
+        if fixed * 10 < integers {
+            if std::env::var_os("RIPSOLVE_TRACE").is_some() {
+                eprintln!("  rens: propagated, only {fixed} of {integers} integers fixed, {refuted} refuted");
+            }
+            return None;
+        }
+        let mut neighbourhood = problem.clone();
+        for j in 0..problem.n_cols() {
+            neighbourhood.col_lb[j] = state.lower(j).max(problem.col_lb[j]);
+            neighbourhood.col_ub[j] = state.upper(j).min(problem.col_ub[j]);
+        }
+        if std::env::var_os("RIPSOLVE_TRACE").is_some() {
+            eprintln!("  rens: propagated, {fixed} of {integers} integers fixed (target {rate:.2}), {refuted} refuted");
+        }
+        RENS_DEPTH.with(|d| d.set(d.get() + 1));
+        let searched = rens_search(problem, &neighbourhood, options, remaining_until(deadline), separation);
+        RENS_DEPTH.with(|d| d.set(d.get() - 1));
+        match searched {
+            Ok(found) => return found,
+            Err(compact::Infeasible) => rate *= 0.5,
+        }
+    }
+    None
+}
+
+thread_local! {
+    /// How many propagated RENS sub-searches the current one is inside. A sub-search
+    /// runs on the thread that started it, and runs RENS of its own to this depth, as
+    /// HiGHS's sub-MIPs run theirs: each level decides a share of what the last left.
+    static RENS_DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Levels of propagated RENS below the first: a sub-search at depth `d` runs its own
+/// while `d` is at most this.
+const RENS_NESTING: usize = 2;
+
+/// The share of the integer columns propagated RENS decides before searching the rest.
+/// HiGHS draws its rate from around 0.6 and learns from it; this is the start of that.
+const RENS_TARGET_FIXED: f64 = 0.6;
+
+/// Sub-models propagated RENS tries, halving its rate after each proved empty.
+const RENS_RETRIES: usize = 3;
+
+/// Fixings propagation may refute before propagated RENS settles for what it has.
+const RENS_REFUTATIONS: usize = 1000;
+
+/// Propagation work propagated RENS may spend, per nonzero of the model.
+const RENS_PROPAGATION_WORK: usize = 50;
+
+/// RENS on the box the relaxation draws: see `rens`.
+fn rens_boxed(
     problem: &Problem,
     relaxation: &[f64],
     options: &Options,

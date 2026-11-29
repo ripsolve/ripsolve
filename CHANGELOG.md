@@ -78,6 +78,18 @@
 
 ### Performance
 
+- **RENS as HiGHS runs it, where the relaxation's box holds no point.** When fixing
+  every integer the root relaxation leaves integral gives a sub-model with no point,
+  the integers are instead fixed one at a time at the relaxation's values, the most
+  locked first, each fixing propagated, until 60% are decided; the rest keep their
+  whole domains. A sub-model proved empty is tried again deciding 30%, then 15%.
+  Inside that sub-search the same is done again, ahead of the dive, pump and jump,
+  two levels down, as HiGHS's sub-MIPs run RENS of their own.
+  `nursesched-sprint02` closes in 56 seconds at 80 on twelve threads, where it held
+  270 against an optimum of 58. Over the 89 instances of the 240 that close or end
+  with no point, five more end with one, `piperout-08` and `piperout-27` at their
+  optima, and `istanbul-no-cutoff`, `neos-3216931-puriri` and `traininstance6`; none
+  closed before fails to close, and `ns1208400` goes from 2.5 to 5.5 seconds.
 - **A column out of an inequality that holds with equality at an optimum.** HiGHS's
   aggregator, for one-sided rows: a continuous column whose bounds its rows imply
   has a reduced cost of zero at every dual solution, and when that, with the signs
