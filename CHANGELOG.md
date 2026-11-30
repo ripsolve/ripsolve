@@ -78,6 +78,13 @@
 
 ### Performance
 
+- **Columns whose bounds have met leave `reduce` together.** Taken out one at a
+  time, each entry was found in its row by a linear search: `square47` fixes 59297
+  columns out of rows averaging 444 entries and spent 148 seconds in presolve and
+  `reduce`, now 12; `square41` 63 to 9. Both ran far past an 80 second limit (185
+  and 110 seconds), now 101 and 89, most of the rest being the reading of the file.
+  The reduced models are the same.
+
 - **Propagated RENS also where the root found a poor point.** HiGHS runs its RENS at
   the root whatever it holds; here it runs after the root RINS rounds, where the gap
   is still above 1% and the chain has not run it already. After RINS rather than
