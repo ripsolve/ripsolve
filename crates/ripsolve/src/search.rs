@@ -2302,7 +2302,14 @@ fn solve_separating(
     // inside the search has to know this happened. The solution comes back through the
     // map at the end, and a caller's starting point goes down through it at the start.
     if options.aggregate {
-        match reduce::reduce_with_presolve(problem, AGGREGATE_TOLERANCE) {
+        // The limit runs from here, not from after the reduction: `square47` spent 148
+        // seconds reducing and then started the search with its whole 80 still ahead.
+        let entered = Instant::now();
+        options.deadline =
+            earliest(options.deadline, options.time_limit.map(|limit| entered + limit));
+        let reduced = reduce::reduce_with_presolve(problem, AGGREGATE_TOLERANCE);
+        options.time_limit = options.time_limit.map(|limit| limit.saturating_sub(entered.elapsed()));
+        match reduced {
             Err(_) => return Solution::without_solution(Status::Infeasible, 0, 0, None),
             Ok(Some((smaller, map, _))) => {
                 let restricted = start.map(|x| map.restrict(x));

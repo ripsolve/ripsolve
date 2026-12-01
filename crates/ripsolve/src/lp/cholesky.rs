@@ -703,7 +703,13 @@ fn amd(a: &SparseMatrix, at: &SparseMatrix, skip: &[bool], stop: Stop) -> Option
     // Exact starting degrees.
     let mut degree = vec![0usize; m];
     let mut stamp = vec![usize::MAX; total.max(m)];
+    // Each row walks every column it is in and every row in those, which on
+    // `neos-3402454-bohle` (2.9M rows, columns of 3000) is 2.6e10 steps: a minute,
+    // past the deadline, with no look at the clock.
     for i in 0..m {
+        if i % CLOCK_EVERY == 0 && stop.hit() {
+            return None;
+        }
         let mut d = 0;
         stamp[i] = i;
         for &e in &elems[i] {
@@ -738,6 +744,9 @@ fn amd(a: &SparseMatrix, at: &SparseMatrix, skip: &[bool], stop: Stop) -> Option
         for i in 0..m {
             if dense[i] {
                 continue;
+            }
+            if i % CLOCK_EVERY == 0 && stop.hit() {
+                return None;
             }
             let mut d = 0usize;
             stamp[i] = usize::MAX - 1 - i;

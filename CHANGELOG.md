@@ -26,6 +26,14 @@
 
 ### Fixed
 
+- **The time limit holds on the largest models.** Two things ran past it. The
+  reduction ahead of the search was not charged to it: the deadline was set after
+  it, so `square47` reduced for 148 seconds and then searched for 80. And the
+  interior point method's ordering counted each row's starting degree without a look
+  at the clock, a minute on `neos-3402454-bohle`'s 2.9M rows. At 80 seconds,
+  `square47` ended at 185 seconds and now at 80, `square41` 110 to 80, `bohle` 117
+  to 82, `bab2`, `ns1760995` and `roi5alpha10n8` from 101-110 to 80.
+
 - **A singular basis is repaired without listing a logical twice.** The repair swaps a
   logical into the position the factorization could not pivot, preferring the one of
   the same index, and took it even when it was already basic at another position. A
