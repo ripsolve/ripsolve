@@ -1157,7 +1157,7 @@ mod tests {
             b.row(&row.iter().map(|&j| (j, 1.0)).collect::<Vec<_>>(), RowSense::Ge, 1.0);
         }
         for h in 0..holes {
-            b.row(&(0..pigeons).map(|p| (x[p][h], 1.0)).collect::<Vec<_>>(), RowSense::Le, 1.0);
+            b.row(&x.iter().map(|row| (row[h], 1.0)).collect::<Vec<_>>(), RowSense::Le, 1.0);
         }
         b.build()
     }

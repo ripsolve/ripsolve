@@ -788,6 +788,7 @@ impl<'a> Worker<'a> {
         decided * 100 >= free * options.restart_share
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn new(
         problem: &'a Problem,
         lp: Lp,
@@ -1106,8 +1107,8 @@ impl<'a> Worker<'a> {
                 // The node is empty. Ask why, in terms of the branchings that made it so,
                 // and keep the answer: it is a statement about the model, so every node
                 // below obeys it and no other branch need rediscover it.
-                if options.conflict_analysis {
-                    if let Some(clause) = propagate::explain(
+                if options.conflict_analysis
+                    && let Some(clause) = propagate::explain(
                         problem,
                         self.rows_of_a,
                         &self.clauses,
@@ -1117,10 +1118,10 @@ impl<'a> Worker<'a> {
                         &node_ub,
                         CONFLICT_EXPLAIN_BUDGET,
                         options.integrality_tolerance,
-                    ) && self.clauses.add(clause)
-                    {
-                        self.learned += 1;
-                    }
+                    )
+                    && self.clauses.add(clause)
+                {
+                    self.learned += 1;
                 }
                 self.node_lb = node_lb;
                 self.node_ub = node_ub;
@@ -1848,6 +1849,7 @@ struct RootCuts {
 /// Returns the model to search rather than rebinding the caller's, which is what keeps
 /// "the presolved model" and "the presolved model plus cuts" from being the same
 /// variable.
+#[allow(clippy::too_many_arguments)]
 fn separate_at_root(
     problem: &Problem,
     mut lp: Lp,

@@ -282,6 +282,10 @@ fn take(list: &mut Vec<(usize, f64)>, key: usize) -> Option<f64> {
     Some(list.swap_remove(at).1)
 }
 
+/// What [`Work::switch_of`] finds in a row: its two-valued integer column, and each
+/// other column with its value at either of that column's values.
+type Switch = (usize, Vec<(usize, (f64, f64))>);
+
 impl<'a> Work<'a> {
     fn new(problem: &'a Problem, tolerance: f64) -> Self {
         let (n, m) = (problem.n_cols(), problem.n_rows());
@@ -794,7 +798,7 @@ impl<'a> Work<'a> {
         let mut changed = false;
         for r in 0..self.rows.len() {
             let len_r = self.rows[r].len();
-            if !self.row_alive[r] || len_r < 3 || len_r > SUBSTITUTE_LENGTH {
+            if !self.row_alive[r] || !(3..=SUBSTITUTE_LENGTH).contains(&len_r) {
                 continue;
             }
             let (lo, hi) = (self.row_lb[r], self.row_ub[r]);
@@ -1230,7 +1234,7 @@ impl<'a> Work<'a> {
         };
         let mut budget = DOMINANCE_BUDGET;
         let mut changed = false;
-        for k in 0..n {
+        for (k, &roomy_down_k) in roomy_down.iter().enumerate() {
             if !self.col_alive[k] || self.cols[k].is_empty() || budget == 0 {
                 continue;
             }
@@ -1254,7 +1258,7 @@ impl<'a> Work<'a> {
                 let lower_k = roomy_up[j]
                     && self.col_lb[k].is_finite()
                     && (self.integer(k) || !self.integer(j));
-                let raise_j = roomy_down[k]
+                let raise_j = roomy_down_k
                     && self.col_ub[j].is_finite()
                     && (self.integer(j) || !self.integer(k));
                 if !lower_k && !raise_j {
@@ -1370,7 +1374,7 @@ impl<'a> Work<'a> {
     /// For [`Work::sweep_switched`]: the two-valued integer column of row `i` at
     /// both of whose values the row is forcing, and each other column's value at
     /// `y = l` and at `y = l + 1`.
-    fn switch_of(&self, i: usize) -> Option<(usize, Vec<(usize, (f64, f64))>)> {
+    fn switch_of(&self, i: usize) -> Option<Switch> {
         let row = &self.rows[i];
         if row.iter().any(|&(k, _)| !self.col_lb[k].is_finite() || !self.col_ub[k].is_finite()) {
             return None;

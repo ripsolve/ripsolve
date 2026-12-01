@@ -156,7 +156,7 @@ pub fn aggregate(
     let mut consumed = vec![false; m];
     let length: Vec<usize> = (0..n).map(|j| problem.matrix.column(j).0.len()).collect();
 
-    for i in 0..m {
+    for (i, consumed) in consumed.iter_mut().enumerate() {
         let (lo, hi) = (problem.row_lb[i], problem.row_ub[i]);
         if !lo.is_finite() || !hi.is_finite() || (hi - lo).abs() > tolerance {
             continue;
@@ -198,11 +198,11 @@ pub fn aggregate(
                 }
                 col_lb[root_p] = value;
                 col_ub[root_p] = value;
-                consumed[i] = true;
+                *consumed = true;
             } else if residual.abs() > tolerance {
                 return Err(Infeasible);
             } else {
-                consumed[i] = true;
+                *consumed = true;
             }
             continue;
         }
@@ -249,7 +249,7 @@ pub fn aggregate(
         links.alpha[drop] = alpha;
         links.beta[drop] = beta;
         substitutions.push((drop, keep, alpha, beta));
-        consumed[i] = true;
+        *consumed = true;
     }
 
     if substitutions.is_empty() {
@@ -272,8 +272,8 @@ pub fn aggregate(
     let mut accumulator = vec![0.0f64; kept_columns.len()];
     let mut touched: Vec<usize> = Vec::new();
 
-    for i in 0..m {
-        if consumed[i] {
+    for (i, &consumed) in consumed.iter().enumerate() {
+        if consumed {
             continue;
         }
         let (columns, values) = csr.column(i);

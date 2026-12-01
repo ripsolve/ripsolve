@@ -35,7 +35,7 @@ fn main() {
     let original = Problem::from_file(std::path::Path::new(&path)).unwrap();
     let mut p = original.clone();
     let mut rng = Rng(0x5DEECE66D);
-    let mut widen = |lo: &mut f64, hi: &mut f64, rng: &mut Rng| {
+    let widen = |lo: &mut f64, hi: &mut f64, rng: &mut Rng| {
         let reach = scale * (1.0 + lo.abs().max(hi.abs()).min(1e6)) * (1.0 + rng.next());
         if lo.is_finite() {
             *lo -= reach;

@@ -1771,11 +1771,12 @@ pub fn feasibility_jump_within(
         })
         .collect();
 
-    let mut activity = vec![0.0f64; m];
-    for i in 0..m {
-        let (cols, vals) = csr.column(i);
-        activity[i] = cols.iter().zip(vals).map(|(&j, &a)| a * assign[j]).sum();
-    }
+    let mut activity: Vec<f64> = (0..m)
+        .map(|i| {
+            let (cols, vals) = csr.column(i);
+            cols.iter().zip(vals).map(|(&j, &a)| a * assign[j]).sum()
+        })
+        .collect();
     let mut weight = vec![1.0f64; m];
     let mut violation: Vec<f64> = (0..m)
         .map(|i| row_violation(activity[i], problem.row_lb[i], problem.row_ub[i]))

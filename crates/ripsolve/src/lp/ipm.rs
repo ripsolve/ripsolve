@@ -182,10 +182,10 @@ pub fn solve(
         .map(|j| if j < n { col_scale[j] } else { 1.0 / row_scale[j - n] })
         .collect();
     let mut triplets = Vec::with_capacity(matrix.nnz());
-    for j in 0..n {
+    for (j, &cs) in col_scale.iter().enumerate() {
         let (rs, vs) = matrix.column(j);
         for (&i, &v) in rs.iter().zip(vs) {
-            triplets.push((i, j, v * row_scale[i] * col_scale[j]));
+            triplets.push((i, j, v * row_scale[i] * cs));
         }
     }
     let a = SparseMatrix::from_triplets(m, n, triplets);
@@ -315,12 +315,12 @@ pub fn solve(
     let mut result = ipm.run(&skip);
     // Unscale.
     if !result.v.is_empty() {
-        for j in 0..total {
-            result.v[j] *= sigma[j];
-            result.z[j] /= sigma[j];
+        for ((v, z), &s) in result.v.iter_mut().zip(&mut result.z).zip(&sigma) {
+            *v *= s;
+            *z /= s;
         }
-        for i in 0..m {
-            result.y[i] *= row_scale[i];
+        for (y, &s) in result.y.iter_mut().zip(&row_scale) {
+            *y *= s;
         }
         result.objective = (0..total).map(|j| cost[j] * result.v[j]).sum();
     }
@@ -338,10 +338,10 @@ fn geometric_scaling(a: &SparseMatrix) -> (Vec<f64>, Vec<f64>) {
     for _ in 0..6 {
         let mut rmin = vec![f64::INFINITY; m];
         let mut rmax = vec![0.0f64; m];
-        for j in 0..n {
+        for (j, &cj) in c.iter().enumerate() {
             let (rs, vs) = a.column(j);
             for (&i, &v) in rs.iter().zip(vs) {
-                let x = (v * c[j]).abs();
+                let x = (v * cj).abs();
                 rmin[i] = rmin[i].min(x);
                 rmax[i] = rmax[i].max(x);
             }
@@ -351,7 +351,7 @@ fn geometric_scaling(a: &SparseMatrix) -> (Vec<f64>, Vec<f64>) {
                 r[i] = 1.0 / (rmin[i] * rmax[i]).sqrt();
             }
         }
-        for j in 0..n {
+        for (j, cj) in c.iter_mut().enumerate() {
             let (rs, vs) = a.column(j);
             let mut lo = f64::INFINITY;
             let mut hi = 0.0f64;
@@ -361,7 +361,7 @@ fn geometric_scaling(a: &SparseMatrix) -> (Vec<f64>, Vec<f64>) {
                 hi = hi.max(x);
             }
             if hi > 0.0 {
-                c[j] = 1.0 / (lo * hi).sqrt();
+                *cj = 1.0 / (lo * hi).sqrt();
             }
         }
     }
@@ -383,8 +383,7 @@ impl Ipm<'_> {
         for i in 0..self.m {
             out[i] = -v[self.n + i];
         }
-        for j in 0..self.n {
-            let x = v[j];
+        for (j, &x) in v[..self.n].iter().enumerate() {
             if x == 0.0 {
                 continue;
             }
@@ -397,9 +396,9 @@ impl Ipm<'_> {
 
     /// `[A -I]' y`.
     fn kt_mul(&self, y: &[f64], out: &mut [f64]) {
-        for j in 0..self.n {
+        for (j, out) in out[..self.n].iter_mut().enumerate() {
             let (rs, vs) = self.a.column(j);
-            out[j] = rs.iter().zip(vs).map(|(&i, &a)| a * y[i]).sum();
+            *out = rs.iter().zip(vs).map(|(&i, &a)| a * y[i]).sum();
         }
         for i in 0..self.m {
             out[self.n + i] = -y[i];
@@ -411,8 +410,8 @@ impl Ipm<'_> {
         for i in 0..self.m {
             out[i] = extra[i] * p[i];
         }
-        for j in 0..self.n {
-            if theta[j] == 0.0 {
+        for (j, &theta) in theta[..self.n].iter().enumerate() {
+            if theta == 0.0 {
                 continue;
             }
             let (rs, vs) = self.a.column(j);
@@ -420,7 +419,7 @@ impl Ipm<'_> {
             if dot == 0.0 {
                 continue;
             }
-            let t = dot * theta[j];
+            let t = dot * theta;
             for (&i, &a) in rs.iter().zip(vs) {
                 out[i] += a * t;
             }
@@ -533,8 +532,7 @@ impl Ipm<'_> {
                     .collect();
                 let dx = self.column_solve(&mut bx);
                 let mut adx = vec![0.0; m];
-                for j in 0..n {
-                    let x = dx[j];
+                for (j, &x) in dx[..n].iter().enumerate() {
                     if x == 0.0 {
                         continue;
                     }
@@ -567,8 +565,7 @@ impl Ipm<'_> {
         let m = self.m;
         let apply = |ipm: &Ipm, x: &[f64], out: &mut [f64]| {
             let mut ax = vec![0.0; m];
-            for j in 0..n {
-                let v = x[j];
+            for (j, &v) in x[..n].iter().enumerate() {
                 if v == 0.0 {
                     continue;
                 }
@@ -577,8 +574,8 @@ impl Ipm<'_> {
                     ax[i] += a * v;
                 }
             }
-            for i in 0..m {
-                ax[i] *= ipm.d_inv[i];
+            for (a, &d) in ax.iter_mut().zip(&ipm.d_inv) {
+                *a *= d;
             }
             for j in 0..n {
                 let (rs, vs) = ipm.a.column(j);
@@ -642,12 +639,12 @@ impl Ipm<'_> {
                 }
             }
             Mode::Columns => {
-                for i in 0..self.m {
-                    self.d_inv[i] = 1.0 / extra[i];
+                for (d, &e) in self.d_inv.iter_mut().zip(&extra[..self.m]) {
+                    *d = 1.0 / e;
                 }
                 // A fixed column does not move: an all but infinite diagonal.
-                for j in 0..n {
-                    self.col_diag[j] = if theta[j] > 0.0 { 1.0 / theta[j] } else { 1e20 };
+                for (d, &t) in self.col_diag.iter_mut().zip(&theta[..n]) {
+                    *d = if t > 0.0 { 1.0 / t } else { 1e20 };
                 }
                 let (a, at) = (&self.a, &self.at);
                 if !self.chol.factor(at, a, &self.row_skip, &self.d_inv, &self.col_diag, stop) {
@@ -767,10 +764,10 @@ impl Ipm<'_> {
         // columns sit on the right-hand side.
         let pobj: f64 = (0..total).map(|j| self.cost[j] * st.v[j]).sum();
         let mut dobj = 0.0;
-        for j in 0..total {
+        for (j, &kty) in kty[..total].iter().enumerate() {
             let k = self.kind[j];
             if k == Kind::Fixed {
-                dobj += (self.cost[j] - kty[j]) * st.v[j];
+                dobj += (self.cost[j] - kty) * st.v[j];
             }
             if k.has_lower() {
                 dobj += self.lower[j] * st.zl[j];
@@ -825,14 +822,12 @@ impl Ipm<'_> {
         let n = self.n;
         // A first primal guess inside the bounds, logicals at their rows' activity.
         let mut v = vec![0.0; total];
-        for j in 0..n {
-            v[j] = clamp_into(0.0, self.lower[j], self.upper[j]);
+        for (j, v) in v[..n].iter_mut().enumerate() {
+            *v = clamp_into(0.0, self.lower[j], self.upper[j]);
         }
         let mut act = vec![0.0; self.m];
         let mut xonly = v.clone();
-        for i in 0..self.m {
-            xonly[n + i] = 0.0;
-        }
+        xonly[n..n + self.m].fill(0.0);
         self.k_mul(&xonly, &mut act);
         for i in 0..self.m {
             v[n + i] = if self.kind[n + i] == Kind::Fixed {

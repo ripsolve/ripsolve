@@ -148,9 +148,7 @@ impl Cholesky {
         let ns = sn_start.len() - 1;
         let mut sn_of = vec![0usize; m];
         for s in 0..ns {
-            for k in sn_start[s]..sn_start[s + 1] {
-                sn_of[k] = s;
-            }
+            sn_of[sn_start[s]..sn_start[s + 1]].fill(s);
         }
 
         // Row structure of each supernode's first column, by walking each row's
@@ -513,11 +511,10 @@ fn lower_product_body(
                     }
                 }
             }
-            for q in 0..C {
+            for (q, acc) in acc.iter().enumerate() {
                 let at = (c0 + q) * out_ld + row0 + i0;
-                let t = &mut out[at..at + R];
-                for r in 0..R {
-                    t[r] -= acc[q][r];
+                for (t, a) in out[at..at + R].iter_mut().zip(acc) {
+                    *t -= a;
                 }
             }
             i0 += R;
@@ -568,11 +565,11 @@ fn etree_and_counts(
     let m = perm.len();
     let mut parent = vec![usize::MAX; m];
     let mut ancestor = vec![usize::MAX; m];
-    for k in 0..m {
+    for (k, &row) in perm.iter().enumerate() {
         if k % CLOCK_EVERY == 0 && stop.hit() {
             return (parent, None);
         }
-        let (cols, _) = at.column(perm[k]);
+        let (cols, _) = at.column(row);
         for &j in cols {
             if skip[j] {
                 continue;
@@ -647,8 +644,8 @@ fn postorder(parent: &[usize]) -> Vec<usize> {
     }
     let mut post = Vec::with_capacity(m);
     let mut stack = Vec::new();
-    for root in 0..m {
-        if parent[root] != usize::MAX {
+    for (root, &up) in parent.iter().enumerate() {
+        if up != usize::MAX {
             continue;
         }
         stack.push(root);
@@ -898,8 +895,7 @@ fn amd(a: &SparseMatrix, at: &SparseMatrix, skip: &[bool], stop: Stop) -> Option
                 if nv[i] == 0 {
                     continue;
                 }
-                for y in x + 1..b {
-                    let j = hashes[y].1;
+                for &(_, j) in &hashes[x + 1..b] {
                     if nv[j] == 0 || elems[i] != elems[j] {
                         continue;
                     }
@@ -985,11 +981,11 @@ mod tests {
             let x: Vec<f64> = (0..m).map(|i| (i as f64 * 0.37).sin()).collect();
             // b = (A Θ A' + D) x
             let mut b: Vec<f64> = (0..m).map(|i| extra[i] * x[i]).collect();
-            for j in 0..n {
+            for (j, &t) in theta.iter().enumerate() {
                 let (rs, vs) = a.column(j);
                 let dot: f64 = rs.iter().zip(vs).map(|(&i, &v)| v * x[i]).sum();
                 for (&i, &v) in rs.iter().zip(vs) {
-                    b[i] += theta[j] * dot * v;
+                    b[i] += t * dot * v;
                 }
             }
             let mut work = Vec::new();
@@ -1007,7 +1003,7 @@ mod tests {
             let at = a.to_csr();
             let skip: Vec<bool> = (0..300).map(|j| j % 17 == 0).collect();
             let order = amd(&a, &at, &skip, Stop::default()).unwrap();
-            let mut seen = vec![false; 200];
+            let mut seen = [false; 200];
             for &r in &order {
                 assert!(!seen[r]);
                 seen[r] = true;

@@ -2223,7 +2223,7 @@ impl<'a> Solver<'a> {
         let lp = self.lp;
         let tol = lp.tol.primal_feasibility;
         let mut superbasic = Vec::new();
-        for j in 0..lp.n_total() {
+        for (j, &vj) in v[..lp.n_total()].iter().enumerate() {
             let Status::NonBasic(at) = self.status[j] else {
                 continue;
             };
@@ -2231,7 +2231,7 @@ impl<'a> Solver<'a> {
             if lo == hi {
                 continue;
             }
-            let x = v[j].clamp(lo, hi);
+            let x = vj.clamp(lo, hi);
             let on_bound = (x - lo).abs() <= tol || (hi - x).abs() <= tol || (at == At::Zero && x.abs() <= tol);
             if on_bound {
                 continue;
@@ -2375,7 +2375,7 @@ impl<'a> Solver<'a> {
         let tol = self.lp.tol.dual_feasibility;
         let mut costs = self.lp.cost.clone();
         let mut shifted = 0usize;
-        for j in 0..self.lp.n_total() {
+        for (j, cost) in costs.iter_mut().enumerate().take(self.lp.n_total()) {
             let Status::NonBasic(at) = self.status[j] else { continue };
             if self.lp.lower[j] == self.lp.upper[j] {
                 continue;
@@ -2392,7 +2392,7 @@ impl<'a> Solver<'a> {
             if d.abs() > SHIFT_LIMIT {
                 return;
             }
-            costs[j] -= d;
+            *cost -= d;
             shifted += 1;
         }
         if std::env::var_os("RIPSOLVE_TRACE").is_some() {
@@ -2423,19 +2423,21 @@ impl<'a> Solver<'a> {
         let n = lp.n_structural;
         let total = lp.n_total();
         let tol = lp.tol.dual_feasibility;
-        let mut d = vec![0.0; total];
-        for j in 0..n {
-            let (rs, vs) = lp.matrix.column(j);
-            d[j] = lp.cost[j] - rs.iter().zip(vs).map(|(&i, &a)| a * y[i]).sum::<f64>();
-        }
-        for i in 0..lp.m {
-            d[n + i] = lp.cost[n + i] + y[i];
-        }
-        for j in 0..total {
-            if let Status::NonBasic(at) = self.status[j] {
-                d[j] = match at {
-                    At::Lower => d[j].max(0.0),
-                    At::Upper => d[j].min(0.0),
+        let mut d: Vec<f64> = (0..total)
+            .map(|j| {
+                if j < n {
+                    let (rs, vs) = lp.matrix.column(j);
+                    lp.cost[j] - rs.iter().zip(vs).map(|(&i, &a)| a * y[i]).sum::<f64>()
+                } else {
+                    lp.cost[j] + y[j - n]
+                }
+            })
+            .collect();
+        for (dj, status) in d.iter_mut().zip(&self.status) {
+            if let Status::NonBasic(at) = *status {
+                *dj = match at {
+                    At::Lower => dj.max(0.0),
+                    At::Upper => dj.min(0.0),
                     At::Zero => 0.0,
                 };
             }

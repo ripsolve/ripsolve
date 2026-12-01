@@ -1157,8 +1157,8 @@ impl Lu {
     fn finish(&self, sw: &mut SolveWork, x: &mut HVec, dense: bool, perm: &[usize]) {
         let m = self.m;
         if dense {
-            for k in 0..m {
-                x.val[perm[k]] = sw.w[k];
+            for (k, &p) in perm[..m].iter().enumerate() {
+                x.val[p] = sw.w[k];
                 sw.w[k] = 0.0;
                 sw.mark[k] = false;
             }

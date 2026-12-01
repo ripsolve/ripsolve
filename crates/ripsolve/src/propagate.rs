@@ -170,6 +170,7 @@ fn is_binary(problem: &Problem, j: usize) -> bool {
 /// `Err(Infeasible)` means the node is empty and needs no LP at all.
 ///
 /// `budget` is in matrix entries read. It bounds the whole call, not one round.
+#[allow(clippy::too_many_arguments)]
 pub fn propagate(
     problem: &Problem,
     rows_of_a: &SparseMatrix,
@@ -478,6 +479,7 @@ impl Default for Clauses {
 /// of the model and a clause resting on it would be wrong the moment the incumbent moved;
 /// when it reaches a tightening that is not a fixing ([`Reason::Opaque`]); or when a
 /// column's bounds differ from the root's with nothing recorded to say why.
+#[allow(clippy::too_many_arguments)]
 pub fn explain(
     problem: &Problem,
     rows_of_a: &SparseMatrix,
@@ -647,8 +649,8 @@ pub fn farkas_conflict(
         aggregate.iter_mut().for_each(|c| *c = 0.0);
         let mut required = 0.0f64;
         let mut usable = true;
-        for i in 0..m {
-            let y = sign * ray[i];
+        for (i, &r) in ray[..m].iter().enumerate() {
+            let y = sign * r;
             if y.abs() <= tolerance {
                 continue;
             }
@@ -689,7 +691,8 @@ pub fn farkas_conflict(
             }
             total
         };
-        if !(reach(lb, ub) < required - tolerance) {
+        // Not `>=`: a NaN reach proves nothing either.
+        if reach(lb, ub).partial_cmp(&(required - tolerance)) != Some(std::cmp::Ordering::Less) {
             continue;
         }
 
@@ -707,7 +710,9 @@ pub fn farkas_conflict(
             let (held_lb, held_ub) = (relaxed_lb[j], relaxed_ub[j]);
             relaxed_lb[j] = problem.col_lb[j];
             relaxed_ub[j] = problem.col_ub[j];
-            if !(reach(&relaxed_lb, &relaxed_ub) < required - tolerance) {
+            if reach(&relaxed_lb, &relaxed_ub).partial_cmp(&(required - tolerance))
+                != Some(std::cmp::Ordering::Less)
+            {
                 // The proof needs this one; put it back.
                 relaxed_lb[j] = held_lb;
                 relaxed_ub[j] = held_ub;

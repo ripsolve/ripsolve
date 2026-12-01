@@ -405,12 +405,9 @@ fn colouring(edges: &[(usize, usize)], n_vertices: usize, k: usize) -> Problem {
     use ripsolve::model::{Builder, RowSense, Sense};
     let mut model = Builder::new(Sense::Minimize).named("colouring");
     let used: Vec<usize> = (0..k).map(|c| model.binary(&format!("w{c}"))).collect();
-    let mut x = vec![Vec::new(); n_vertices];
-    for v in 0..n_vertices {
-        for c in 0..k {
-            x[v].push(model.binary(&format!("x{v}_{c}")));
-        }
-    }
+    let x: Vec<Vec<usize>> = (0..n_vertices)
+        .map(|v| (0..k).map(|c| model.binary(&format!("x{v}_{c}"))).collect())
+        .collect();
     model.objective(&used.iter().map(|&c| (c, 1.0)).collect::<Vec<_>>());
     for row in &x {
         let terms: Vec<(usize, f64)> = row.iter().map(|&c| (c, 1.0)).collect();
@@ -436,12 +433,9 @@ fn packing(weights: &[f64], n_bins: usize, capacity: f64) -> Problem {
     let open: Vec<usize> = (0..n_bins)
         .map(|b| model.binary(&format!("y{b}")))
         .collect();
-    let mut x = vec![Vec::new(); weights.len()];
-    for i in 0..weights.len() {
-        for b in 0..n_bins {
-            x[i].push(model.binary(&format!("x{i}_{b}")));
-        }
-    }
+    let x: Vec<Vec<usize>> = (0..weights.len())
+        .map(|i| (0..n_bins).map(|b| model.binary(&format!("x{i}_{b}"))).collect())
+        .collect();
     model.objective(&open.iter().map(|&c| (c, 1.0)).collect::<Vec<_>>());
     for row in &x {
         let terms: Vec<(usize, f64)> = row.iter().map(|&c| (c, 1.0)).collect();

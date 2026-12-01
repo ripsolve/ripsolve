@@ -24,8 +24,8 @@ fn main() {
         .unwrap_or(200_000);
 
     println!(
-        "{:<22} {:>7} {:>7} {:>9} {:>8} {:>9}  {}",
-        "model", "rows", "cols", "iters", "density", "<=10%", "status"
+        "{:<22} {:>7} {:>7} {:>9} {:>8} {:>9}  status",
+        "model", "rows", "cols", "iters", "density", "<=10%"
     );
     for path in args.iter().filter(|a| !a.starts_with("--")) {
         let name = std::path::Path::new(path)
