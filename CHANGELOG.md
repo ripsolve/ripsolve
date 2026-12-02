@@ -86,6 +86,14 @@
 
 ### Performance
 
+- **A node's two children share the factors of its basis.** The LP kept the
+  factorizations of recent bases, but a solve that started from one took it out, so
+  the second child of a node, and the second probe of a strong-branching pair, always
+  refactorized. The solve now takes a copy and keeps the entry. The tree searches
+  about 30% more nodes in the same time; over fifty MIPLIB instances at 80 seconds on
+  twelve threads it closes 31 against 32 (the one lost, `neos-1171448`, varies from
+  run to run) and finds better incumbents on `hypothyroid-k1`, `n5-3`, `timtab1` and
+  `drayage-25-23`.
 - **Node LPs perturb their costs on every model, and a perturbed solve stops at the
   cutoff.** Perturbation was kept to models where at least a tenth of the columns
   carry a cost, so on one with few costs a stalled node handed over to the primal

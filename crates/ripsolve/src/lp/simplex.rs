@@ -1140,7 +1140,13 @@ impl Lp {
                 .factors
                 .iter()
                 .position(|(columns, _)| *columns == start.basic)?;
-            Some(self.factors.remove(found).1)
+            // A copy, with the entry kept and moved to the front: both children of a
+            // node, and both probes of a strong-branching pair, start from the same
+            // basis, so taking it out made the second refactorize.
+            let entry = self.factors.remove(found);
+            let copy = entry.1.clone();
+            self.factors.insert(0, entry);
+            Some(copy)
         });
 
         let (solution, basic, basis) = {
