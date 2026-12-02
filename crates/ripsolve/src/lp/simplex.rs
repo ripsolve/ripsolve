@@ -170,12 +170,13 @@ pub struct Tolerances {
     /// Let a stalled warm dual solve perturb its costs however few columns carry one;
     /// see [`PERTURB_MIN_COSTED`].
     ///
-    /// For re-solves after cuts. A node repairs one branched bound, and there the
-    /// primal method is the better way out of a stall on a model with few costs. Cuts
-    /// leave the basis primal infeasible across many rows at once, and the primal
-    /// method does not find its way back: on `neos-950242`, objective on one column in
-    /// a few thousand, the first round's re-solve handed over after 100 pivots and the
-    /// primal method spent the rest of a minute on it. Perturbed, it takes 133 pivots.
+    /// For re-solves after cuts, and for the tree's node LPs. Cuts leave the basis
+    /// primal infeasible across many rows at once, and the primal method does not find
+    /// its way back: on `neos-950242`, objective on one column in a few thousand, the
+    /// first round's re-solve handed over after 100 pivots and the primal method spent
+    /// the rest of a minute on it. Perturbed, it takes 133 pivots. A node repairs only
+    /// one branched bound, but an infeasible one stalls the same way; see the search's
+    /// `tree_tol`.
     pub perturb_uncosted: bool,
 }
 
@@ -2828,6 +2829,54 @@ impl<'a> Solver<'a> {
         Err(LpStatus::IterationLimit)
     }
 
+    /// The objective on the costs the dual method is running on, shifted or not.
+    fn shifted_objective(&self) -> f64 {
+        (0..self.lp.n_total()).map(|j| self.cost(j) * self.z[j]).sum()
+    }
+
+    /// A lower bound on the LP's optimum under its real costs, from this basis.
+    ///
+    /// For any row prices `y`, the objective equals `sum_j d_j v_j` over every column
+    /// and logical, `d = c - [A -I]'y`, since `[A -I] v = 0`. Its least over the box is
+    /// therefore a bound whatever `y` is. Priced by this basis on the real costs, the
+    /// basic columns' `d` is zero and each nonbasic one is taken at the bound its sign
+    /// favours; one that would need an infinite bound proves nothing, and the result is
+    /// minus infinity. A `d` within rounding of zero is taken at the column's value, as
+    /// HiGHS does. This is how a dual method on shifted costs can still stop at a
+    /// cutoff.
+    fn exact_bound(&mut self) -> f64 {
+        const ZERO: f64 = 1e-9;
+        let m = self.lp.m;
+        let n = self.lp.n_structural;
+        let basic_costs: Vec<f64> = (0..m).map(|i| self.lp.cost[self.basic[i]]).collect();
+        let mut y = Vec::new();
+        self.basis.btran(&basic_costs, &mut y);
+        let mut total = 0.0;
+        for j in 0..self.lp.n_total() {
+            if matches!(self.status[j], Status::Basic { .. }) {
+                continue;
+            }
+            let d = if j < n {
+                let (rows, vals) = self.lp.matrix.column(j);
+                self.lp.cost[j] - rows.iter().zip(vals).map(|(&i, &a)| y[i] * a).sum::<f64>()
+            } else {
+                y[j - n]
+            };
+            let active = if d > ZERO {
+                self.lp.lower[j]
+            } else if d < -ZERO {
+                self.lp.upper[j]
+            } else {
+                self.z[j]
+            };
+            if !active.is_finite() {
+                return f64::NEG_INFINITY;
+            }
+            total += d * active;
+        }
+        total
+    }
+
     /// Current value of the internal minimization objective.
     fn objective(&self) -> f64 {
         (0..self.lp.n_total())
@@ -3120,6 +3169,10 @@ impl<'a> Solver<'a> {
         let mut bland_run = BLAND_RUN;
         // The iteration at which an infeasibility claim was last checked; see below.
         let mut verified_at = usize::MAX;
+        // The iteration before which the real costs' bound is not asked for again,
+        // after it last failed to pass the cutoff.
+        let mut exact_check_from = 0usize;
+        const EXACT_CHECK_STRIDE: usize = 10;
 
         // Polled rather than checked every pivot: reading the clock is not free, and on
         // a small LP a pivot costs little more.
@@ -3150,9 +3203,25 @@ impl<'a> Solver<'a> {
                 self.bland_iterations += 1;
             }
             // The cutoff compares the objective with an incumbent, which says something
-            // only of the model's own costs.
-            if self.perturbed.is_none() && cutoff.is_some_and(|limit| self.objective() > limit) {
-                return Some(LpStatus::CutOff);
+            // only of the model's own costs. On shifted costs the objective climbed is
+            // the shifted one, so its passing the cutoff is only the cue to ask what the
+            // real costs prove at this basis; see `Solver::exact_bound`. Without that a
+            // perturbed solve never stopped at the cutoff, and a node past it ran on to
+            // its optimum or to a proof of infeasibility. With uncosted perturbation in
+            // the tree, `app1-1` at one thread ends 760 nodes this way where it ended 30.
+            if let Some(limit) = cutoff {
+                if self.perturbed.is_none() {
+                    if self.objective() > limit {
+                        return Some(LpStatus::CutOff);
+                    }
+                } else if *iterations >= exact_check_from
+                    && self.shifted_objective() > limit
+                {
+                    if self.exact_bound() > limit {
+                        return Some(LpStatus::CutOff);
+                    }
+                    exact_check_from = *iterations + EXACT_CHECK_STRIDE;
+                }
             }
 
             // The reduced costs the ratio test reads. Each pivot changes every one of

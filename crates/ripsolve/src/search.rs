@@ -3479,9 +3479,18 @@ fn solve_once(
     // seconds without it and stays open at 80 with it, `drayage-100-23` takes 30
     // seconds against 2. In the tree, repairing a branched bound, it pays:
     // `neos-1582420` closes in 38 seconds with it and not at all without.
+    //
+    // Node LPs perturb their costs on every model, not only those where most columns
+    // carry one. A stalled node on a model with few costs used to hand over to the
+    // primal method, which proves an infeasible node slowly: `app1-1` at one thread spent
+    // 33 of 40 seconds of node LP in infeasible nodes, at about 550 pivots each against
+    // 56 for the rest, and searched 431 nodes; perturbed, 1834. What made it affordable
+    // is that a perturbed solve now stops at the cutoff; see `Solver::exact_bound`. Over
+    // fifty MIPLIB instances at 80 seconds on twelve threads it closes 32 against 31,
+    // gaining `neos-1582420` and `nw04` and losing `dano3_3`.
     let tree_tol = crate::lp::Tolerances {
         long_step: true,
-        perturb_uncosted: false,
+        perturb_uncosted: true,
         ..lp.tolerances()
     };
     lp = lp.with_tolerances(tree_tol);

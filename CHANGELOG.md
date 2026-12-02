@@ -86,6 +86,17 @@
 
 ### Performance
 
+- **Node LPs perturb their costs on every model, and a perturbed solve stops at the
+  cutoff.** Perturbation was kept to models where at least a tenth of the columns
+  carry a cost, so on one with few costs a stalled node handed over to the primal
+  method, which proves an infeasible node slowly: `app1-1` at one thread spent 33 of
+  its 40 seconds of node LP in infeasible nodes and searched 431 nodes. A perturbed
+  solve, though, never stopped at the incumbent's cutoff, since the objective it
+  climbs is the shifted one. When that passes the cutoff the solve now asks what the
+  real costs prove at its basis, the bound HiGHS computes the same way, and stops if
+  it is past. `app1-1` then searches 1834 nodes. Over fifty MIPLIB instances at 80
+  seconds on twelve threads it closes 32 against 31, gaining `neos-1582420` and
+  `nw04` and losing `dano3_3`.
 - **MIR aggregation looks up its cancelling rows once per round.** Which row
   cancels a continuous column depends only on the column, the sign it carries and
   the rows already summed, but it was searched for afresh from every starting row,
