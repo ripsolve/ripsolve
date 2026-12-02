@@ -86,6 +86,16 @@
 
 ### Performance
 
+- **MIR aggregation looks up its cancelling rows once per round.** Which row
+  cancels a continuous column depends only on the column, the sign it carries and
+  the rows already summed, but it was searched for afresh from every starting row,
+  reading the column's whole length each time. The shortest few tight rows per
+  column and sign are now kept for the round, which gives the same cuts: `app1-1`,
+  with continuous columns in 1225 of its 3649 rows, cuts the same 39 root rounds in
+  3.9 seconds rather than 15.0, and closes at 80 seconds on twelve threads, which
+  it did not; `rd-rplusc-21` spent 43 seconds on its one round, past an 80 second
+  limit to 90, and now 0.4. Over fifty MIPLIB instances at 80 seconds it closes 33
+  against 32 and loses none.
 - **Columns whose bounds have met leave `reduce` together.** Taken out one at a
   time, each entry was found in its row by a linear search: `square47` fixes 59297
   columns out of rows averaging 444 entries and spent 148 seconds in presolve and

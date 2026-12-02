@@ -853,6 +853,7 @@ pub fn separate_mir(problem: &Problem, x: &[f64], limit: usize) -> Vec<Cut> {
             cols.iter().zip(vals).map(|(&k, &v)| v * x[k]).sum()
         })
         .collect();
+    let mut tight = TightRows::new(problem.n_cols());
 
     for i in 0..problem.n_rows() {
         let (cols, vals) = csr.column(i);
@@ -878,7 +879,7 @@ pub fn separate_mir(problem: &Problem, x: &[f64], limit: usize) -> Vec<Cut> {
             if found.len() == before
                 && work < budget
                 && let Some(cut) =
-                    aggregate_and_round(problem, &csr, &activity, i, terms, bound, x, &vubs, &mut work)
+                    aggregate_and_round(problem, &csr, &activity, &mut tight, i, terms, bound, x, &vubs, &mut work)
             {
                 found.push(cut);
             }
@@ -968,6 +969,69 @@ fn shift_to_zero(
 
 /// Rows combined at most, counting the one started from; see [`aggregate_and_round`].
 const MAX_AGGREGATED_ROWS: usize = 5;
+
+/// For each continuous column and each sign its coefficient can have in the sum being
+/// built, the rows that could cancel it: tight at the point on the side they would be
+/// added from, shortest first, as many as aggregation could ever need.
+///
+/// Which row cancels a column depends only on the column, that sign, and which rows the
+/// sum already holds, never on the row it started from. Searched afresh from every start
+/// row, the column's whole length was read each time: `app1-1` has continuous columns
+/// in 1225 of its 3649 rows, and one round of separation took 0.3s, nine times the LP
+/// re-solve after it, and 15s over the root.
+///
+/// The sum holds fewer than [`MAX_AGGREGATED_ROWS`] rows when a column is cancelled, so
+/// keeping that many of the shortest gives the same choice as the full search,
+/// including its tie-break of the first such row in column order.
+struct TightRows {
+    lists: Vec<Option<Vec<(usize, f64, f64)>>>,
+}
+
+impl TightRows {
+    fn new(n_cols: usize) -> Self {
+        Self {
+            lists: vec![None; 2 * n_cols],
+        }
+    }
+
+    /// `(row, coefficient of j in it, side added from)` for column `j` carrying a
+    /// positive coefficient in the sum when `positive`.
+    fn of(
+        &mut self,
+        problem: &Problem,
+        csr: &crate::sparse::SparseMatrix,
+        activity: &[f64],
+        j: usize,
+        positive: bool,
+    ) -> &[(usize, f64, f64)] {
+        self.lists[2 * j + usize::from(positive)].get_or_insert_with(|| {
+            let (rows_of_j, coefficients) = problem.matrix.column(j);
+            let mut found: Vec<(usize, usize, f64, f64)> = Vec::new();
+            for (&r, &arj) in rows_of_j.iter().zip(coefficients) {
+                if arj.abs() <= TOL {
+                    continue;
+                }
+                // The multiplier is `-c_j / a_rj`, positive when the signs differ.
+                let side = if positive != (arj > 0.0) {
+                    problem.row_ub[r]
+                } else {
+                    problem.row_lb[r]
+                };
+                if !side.is_finite() {
+                    continue;
+                }
+                if (activity[r] - side).abs() > AGGREGATION_TIGHT * (1.0 + side.abs()) {
+                    continue;
+                }
+                found.push((csr.column(r).0.len(), r, arj, side));
+            }
+            // Stable, so equal lengths keep column order.
+            found.sort_by_key(|&(len, ..)| len);
+            found.truncate(MAX_AGGREGATED_ROWS);
+            found.into_iter().map(|(_, r, arj, side)| (r, arj, side)).collect()
+        })
+    }
+}
 /// The longest aggregated row worth rounding. Each step can add a whole row's entries,
 /// and a cut that long is rarely worth its place even when it is violated.
 const MAX_AGGREGATED_LENGTH: usize = 500;
@@ -998,6 +1062,7 @@ fn aggregate_and_round(
     problem: &Problem,
     csr: &crate::sparse::SparseMatrix,
     activity: &[f64],
+    tight: &mut TightRows,
     start: usize,
     terms: Vec<(usize, f64)>,
     bound: f64,
@@ -1026,27 +1091,13 @@ fn aggregate_and_round(
         let cj = row[&j];
 
         // The shortest row that can cancel it, tight at the point on the side it would
-        // be added from.
-        let (rows_of_j, coefficients) = problem.matrix.column(j);
-        let mut chosen: Option<(usize, f64, f64, usize)> = None;
-        for (&r, &arj) in rows_of_j.iter().zip(coefficients) {
-            if used.contains(&r) || arj.abs() <= TOL {
-                continue;
-            }
-            let lambda = -cj / arj;
-            let side = if lambda > 0.0 { problem.row_ub[r] } else { problem.row_lb[r] };
-            if !side.is_finite() {
-                continue;
-            }
-            if (activity[r] - side).abs() > AGGREGATION_TIGHT * (1.0 + side.abs()) {
-                continue;
-            }
-            let len = csr.column(r).0.len();
-            if chosen.is_none_or(|(_, _, _, held)| len < held) {
-                chosen = Some((r, lambda, side, len));
-            }
-        }
-        let (r, lambda, side, _) = chosen?;
+        // be added from, and not already in the sum.
+        let (r, arj, side) = tight
+            .of(problem, csr, activity, j, cj > 0.0)
+            .iter()
+            .find(|&&(r, _, _)| !used.contains(&r))
+            .copied()?;
+        let lambda = -cj / arj;
 
         let (cols, vals) = csr.column(r);
         *work += cols.len() + row.len();
