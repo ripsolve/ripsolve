@@ -1468,6 +1468,16 @@ pub fn reduce_with_presolve(
     problem: &Problem,
     tolerance: f64,
 ) -> Result<Option<(Problem, Postsolve, Stats)>, Infeasible> {
+    reduce_with_presolve_enumerating(problem, tolerance, true)
+}
+
+/// [`reduce_with_presolve`], whose probing enumerates short rows only when `enumerate`
+/// is true; see [`crate::probe::probe_bounds_with`].
+pub fn reduce_with_presolve_enumerating(
+    problem: &Problem,
+    tolerance: f64,
+    enumerate: bool,
+) -> Result<Option<(Problem, Postsolve, Stats)>, Infeasible> {
     let mut model = problem.clone();
     let mut map: Option<Postsolve> = None;
     let mut total = Stats::default();
@@ -1489,7 +1499,7 @@ pub fn reduce_with_presolve(
                 }
                 links = found;
             }
-            let Some((more, found)) = crate::probe::probe_bounds(&mut model, 0.5f64.powi(probes as i32))
+            let Some((more, found)) = crate::probe::probe_bounds_with(&mut model, 0.5f64.powi(probes as i32), enumerate)
             else {
                 return Err(Infeasible);
             };

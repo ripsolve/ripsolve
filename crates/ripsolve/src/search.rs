@@ -128,6 +128,12 @@ pub struct Options {
     /// solver's 8438. Whatever its 56x advantage there is, it is not implications we
     /// lack, and that rules out the explanation three builds were resting on.
     pub root_probing: bool,
+    /// In the probing of the renumbering reductions (`aggregate`), also enumerate the
+    /// assignments of short binary rows. Off in the sub-searches of the improvement
+    /// heuristics, which run the reductions again on every neighbourhood: on a random
+    /// 30-by-30 BILP, three of them spent 16 ms of a 48 ms solve enumerating, and found
+    /// nothing.
+    pub row_enumeration: bool,
     /// Learn a clause from every node propagation proves empty, and propagate it below.
     ///
     /// Needs `node_propagation`, which is what detects the conflict to learn from -- and
@@ -343,6 +349,7 @@ impl Default for Options {
             node_propagation: true,
             rapid_learning: false,
             root_probing: false,
+            row_enumeration: true,
             conflict_analysis: false,
             aggregate: true,
             cdcl: true,
@@ -2309,7 +2316,7 @@ fn solve_separating(
         let entered = Instant::now();
         options.deadline =
             earliest(options.deadline, options.time_limit.map(|limit| entered + limit));
-        let reduced = reduce::reduce_with_presolve(problem, AGGREGATE_TOLERANCE);
+        let reduced = reduce::reduce_with_presolve_enumerating(problem, AGGREGATE_TOLERANCE, options.row_enumeration);
         options.time_limit = options.time_limit.map(|limit| limit.saturating_sub(entered.elapsed()));
         match reduced {
             Err(_) => return Solution::without_solution(Status::Infeasible, 0, 0, None),
@@ -4797,6 +4804,7 @@ fn sub_search(options: &Options, backstop: Option<Duration>) -> Options {
         time_limit: None,
         deadline: earliest(options.deadline, backstop.map(|left| Instant::now() + left)),
         cut_rounds: options.cut_rounds.min(SUB_CUT_ROUNDS),
+        row_enumeration: false,
         ..*options
     }
 }

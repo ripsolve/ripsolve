@@ -68,6 +68,12 @@ const CONTINUOUS_STEP: f64 = 1e-3;
 /// `share` scales the budget, so that a later pass over a model already probed spends
 /// less than the first.
 pub fn probe_bounds(problem: &mut Problem, share: f64) -> Option<(Vec<Link>, ProbeStats)> {
+    probe_bounds_with(problem, share, true)
+}
+
+/// [`probe_bounds`], with the enumeration of short rows ([`enumerate_rows`]) left out
+/// when `enumerate` is false.
+pub fn probe_bounds_with(problem: &mut Problem, share: f64, enumerate: bool) -> Option<(Vec<Link>, ProbeStats)> {
     let n = problem.n_cols();
     let mut stats = ProbeStats::default();
     let mut links = Vec::new();
@@ -195,7 +201,7 @@ pub fn probe_bounds(problem: &mut Problem, share: f64) -> Option<(Vec<Link>, Pro
         }
     }
 
-    if !enumerate_rows(&mut prober, total / 2, &mut links, &mut stats) {
+    if enumerate && !enumerate_rows(&mut prober, total / 2, &mut links, &mut stats) {
         return None;
     }
 

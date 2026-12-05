@@ -86,6 +86,14 @@
 
 ### Performance
 
+- **Improvement sub-searches no longer enumerate rows.** Each RINS, RENS and reduced
+  cost neighbourhood search runs the reductions again on its own model, and with them
+  the enumeration of short binary rows, which on dense knapsack rows gives up on every
+  row after the work is spent. Three such searches spent 16 ms of a 48 ms solve of a
+  random 30-by-30 BILP enumerating and found nothing. The solve of the original model
+  still enumerates, unchanged. On six random BILPs of 30 to 50 variables, one thread,
+  the solve takes 10 to 39% less time (`max_30var_30con` 49 ms to 30 ms).
+
 - **A node's two children share the factors of its basis.** The LP kept the
   factorizations of recent bases, but a solve that started from one took it out, so
   the second child of a node, and the second probe of a strong-branching pair, always
